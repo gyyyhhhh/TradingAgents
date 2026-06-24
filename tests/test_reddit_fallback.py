@@ -85,6 +85,14 @@ class TestJsonFallsBackToRss:
         rss.assert_called_once()
         assert out and out[0]["source"] == "rss"
 
+    def test_429_skips_rss_to_avoid_long_rate_limit_stalls(self):
+        err = HTTPError("url", 429, "Too Many Requests", {}, None)
+        with patch.object(reddit, "urlopen", side_effect=err), \
+             patch.object(reddit, "_fetch_subreddit_rss", return_value=[{"title": "x"}]) as rss:
+            out = reddit._fetch_subreddit("NVDA", "stocks", 5, 5.0)
+        rss.assert_not_called()
+        assert out == []
+
 
 @pytest.mark.unit
 class TestFormatterHandlesRssPosts:

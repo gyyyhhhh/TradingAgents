@@ -4,6 +4,7 @@ from typing import Any, Mapping, Optional
 
 import yfinance as yf
 from langchain_core.messages import HumanMessage, RemoveMessage
+from tradingagents.dataflows.symbol_utils import is_a_share_symbol, normalize_a_share_symbol
 
 # Import tools from separate utility files
 from tradingagents.agents.utils.core_stock_tools import (
@@ -22,6 +23,9 @@ from tradingagents.agents.utils.news_data_tools import (
     get_news,
     get_insider_transactions,
     get_global_news
+)
+from tradingagents.agents.utils.macro_data_tools import (
+    get_macro_data
 )
 from tradingagents.agents.utils.market_data_validation_tools import (
     get_verified_market_snapshot
@@ -43,7 +47,11 @@ def get_language_instruction() -> str:
     lang = get_config().get("output_language", "English")
     if lang.strip().lower() == "english":
         return ""
-    return f" Write your entire response in {lang}."
+    return (
+        f" Write your entire response in {lang}. If tool results, source data, or prior "
+        f"messages are in English, translate and summarize them into {lang}. Do not answer "
+        "in English except for tickers, numbers, company names, and unavoidable technical terms."
+    )
 
 
 def _clean_identity_value(value: Any) -> Optional[str]:
@@ -71,6 +79,21 @@ def resolve_instrument_identity(ticker: str) -> dict:
     ticker-only context rather than failing before analysis starts. Cached so
     the lookup happens at most once per ticker per process.
     """
+    if is_a_share_symbol(ticker):
+        canonical = normalize_a_share_symbol(ticker)
+        if canonical.endswith(".SS"):
+            exchange = "Shanghai Stock Exchange"
+        elif canonical.endswith(".SZ"):
+            exchange = "Shenzhen Stock Exchange"
+        elif canonical.endswith(".BJ"):
+            exchange = "Beijing Stock Exchange"
+        else:
+            exchange = "China A-share market"
+        return {
+            "exchange": exchange,
+            "quote_type": "China A-share equity",
+        }
+
     try:
         info = yf.Ticker(ticker.upper()).info or {}
     except Exception as exc:  # noqa: BLE001 — fail open, never block the run
@@ -107,10 +130,13 @@ def build_instrument_context(
     classification are injected so agents anchor to the real company rather
     than pattern-matching the price chart to a wrong one (#814).
     """
+    asset_type = str(asset_type or "stock").strip().lower()
     is_crypto = asset_type == "crypto"
+    is_a_share = asset_type == "a_share" or is_a_share_symbol(ticker)
+    display_ticker = normalize_a_share_symbol(ticker) if is_a_share else ticker
     instrument_label = "asset" if is_crypto else "instrument"
     context = (
-        f"The {instrument_label} to analyze is `{ticker}`. "
+        f"The {instrument_label} to analyze is `{display_ticker}`. "
         "Use this exact ticker in every tool call, report, and recommendation, "
         "preserving any exchange suffix (e.g. `.TO`, `.L`, `.HK`, `.T`, `-USD`)."
     )
@@ -141,6 +167,14 @@ def build_instrument_context(
         context += (
             " Treat it as a crypto asset rather than a company, and do not "
             "assume company fundamentals are available."
+        )
+    elif is_a_share:
+        context += (
+            " Treat it as a China A-share equity quoted in CNY. Preserve the "
+            "`.SS`, `.SZ`, or `.BJ` suffix, use the A-share free data fallback "
+            "chain for quotes, history, fundamentals, and news, and account for "
+            "A-share market rules such as T+1 settlement, daily limit moves, "
+            "board-lot trading, stamp duty, and exchange-specific liquidity."
         )
     return context
 

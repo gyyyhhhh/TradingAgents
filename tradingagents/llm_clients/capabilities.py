@@ -113,15 +113,17 @@ _BY_ID: dict[str, ModelCapabilities] = {
 _BY_PATTERN: list[tuple[re.Pattern[str], ModelCapabilities]] = [
     (re.compile(r"^deepseek-v\d"), _DEEPSEEK_THINKING),
     (re.compile(r"^deepseek-reasoner"), _DEEPSEEK_THINKING),
-    (re.compile(r"^MiniMax-M\d"), _MINIMAX_THINKING),
+    (re.compile(r"^minimax-m\d"), _MINIMAX_THINKING),
 ]
 
 
 def get_capabilities(model_name: str) -> ModelCapabilities:
     """Resolve capabilities by exact ID, then pattern, then default."""
-    if model_name in _BY_ID:
-        return _BY_ID[model_name]
+    normalized_name = model_name.lower()
+    by_id_lower = {key.lower(): caps for key, caps in _BY_ID.items()}
+    if normalized_name in by_id_lower:
+        return by_id_lower[normalized_name]
     for pattern, caps in _BY_PATTERN:
-        if pattern.match(model_name):
+        if pattern.match(normalized_name):
             return caps
     return _DEFAULT

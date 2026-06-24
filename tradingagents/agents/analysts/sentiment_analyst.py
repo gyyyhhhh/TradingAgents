@@ -39,12 +39,62 @@ from tradingagents.agents.utils.structured import (
     bind_structured,
     invoke_structured_or_freetext,
 )
+from tradingagents.dataflows.config import get_config
 from tradingagents.dataflows.reddit import fetch_reddit_posts
 from tradingagents.dataflows.stocktwits import fetch_stocktwits_messages
+from tradingagents.dataflows.symbol_utils import is_a_share_symbol, normalize_a_share_symbol
 
 
 def _seven_days_back(trade_date: str) -> str:
     return (datetime.strptime(trade_date, "%Y-%m-%d") - timedelta(days=7)).strftime("%Y-%m-%d")
+
+
+def _compact_block(text: str, max_chars: int = 1800) -> str:
+    text = str(text or "").strip()
+    if len(text) <= max_chars:
+        return text
+    head = text[: max_chars // 2].rstrip()
+    tail = text[-max_chars // 2 :].lstrip()
+    return f"{head}\n\n<compressed: middle omitted after upstream timeout>\n\n{tail}"
+
+
+def _format_sentiment_messages(
+    *,
+    system_message: str,
+    current_date: str,
+    instrument_context: str,
+    messages,
+):
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                "You are a helpful AI assistant, collaborating with other assistants."
+                " If you or any other assistant has the FINAL TRANSACTION PROPOSAL: **BUY/HOLD/SELL** or deliverable,"
+                " prefix your response with FINAL TRANSACTION PROPOSAL: **BUY/HOLD/SELL** so the team knows to stop."
+                "\n{system_message}\n"
+                "For your reference, the current date is {current_date}. {instrument_context}",
+            ),
+            MessagesPlaceholder(variable_name="messages"),
+        ]
+    )
+    return (
+        prompt.partial(system_message=system_message)
+        .partial(current_date=current_date)
+        .partial(instrument_context=instrument_context)
+        .format_messages(messages=messages)
+    )
+
+
+def _stocktwits_block_for_ticker(ticker: str, asset_type: str) -> str:
+    if str(asset_type or "").lower() == "a_share" or is_a_share_symbol(ticker):
+        canonical = normalize_a_share_symbol(ticker)
+        return (
+            f"<stocktwits skipped: {canonical} is a China A-share. "
+            "StockTwits symbol streams are not a reliable A-share sentiment source; "
+            "use A-share news, public quotes, capital-flow, and sector sources instead.>"
+        )
+    return fetch_stocktwits_messages(ticker, limit=20, timeout=5.0)
 
 
 def create_sentiment_analyst(llm):
@@ -61,14 +111,21 @@ def create_sentiment_analyst(llm):
         ticker = state["company_of_interest"]
         end_date = state["trade_date"]
         start_date = _seven_days_back(end_date)
+        asset_type = state.get("asset_type", "stock")
         instrument_context = get_instrument_context_from_state(state)
 
         # Pre-fetch all three sources. Each fetcher degrades gracefully and
         # returns a string (no exceptions surface from here), so the LLM
         # always sees something — either real data or a clear placeholder.
         news_block = get_news.func(ticker, start_date, end_date)
-        stocktwits_block = fetch_stocktwits_messages(ticker, limit=30)
-        reddit_block = fetch_reddit_posts(ticker)
+        stocktwits_block = _stocktwits_block_for_ticker(ticker, asset_type)
+        if get_config().get("enable_reddit_sentiment", False):
+            reddit_block = fetch_reddit_posts(ticker, limit_per_sub=2, timeout=3.0)
+        else:
+            reddit_block = (
+                "<reddit disabled by default to avoid public 403/429 rate limits; "
+                "set TRADINGAGENTS_ENABLE_REDDIT=1 to enable it>"
+            )
 
         system_message = _build_system_message(
             ticker=ticker,
@@ -79,28 +136,33 @@ def create_sentiment_analyst(llm):
             reddit_block=reddit_block,
         )
 
-        prompt = ChatPromptTemplate.from_messages(
-            [
-                (
-                    "system",
-                    "You are a helpful AI assistant, collaborating with other assistants."
-                    " If you or any other assistant has the FINAL TRANSACTION PROPOSAL: **BUY/HOLD/SELL** or deliverable,"
-                    " prefix your response with FINAL TRANSACTION PROPOSAL: **BUY/HOLD/SELL** so the team knows to stop."
-                    "\n{system_message}\n"
-                    "For your reference, the current date is {current_date}. {instrument_context}",
-                ),
-                MessagesPlaceholder(variable_name="messages"),
-            ]
-        )
-
-        prompt = prompt.partial(system_message=system_message)
-        prompt = prompt.partial(current_date=end_date)
-        prompt = prompt.partial(instrument_context=instrument_context)
-
         # Format the template into a concrete message list so the structured
         # and free-text paths receive the same input. No bind_tools — the
         # data is already in the prompt.
-        formatted_messages = prompt.format_messages(messages=state["messages"])
+        formatted_messages = _format_sentiment_messages(
+            system_message=system_message,
+            current_date=end_date,
+            instrument_context=instrument_context,
+            messages=state["messages"],
+        )
+        compact_system_message = _build_system_message(
+            ticker=ticker,
+            start_date=start_date,
+            end_date=end_date,
+            news_block=_compact_block(news_block),
+            stocktwits_block=_compact_block(stocktwits_block),
+            reddit_block=_compact_block(reddit_block),
+        )
+        compact_system_message += (
+            "\n\nThis is a compressed retry context after an upstream timeout. "
+            "Preserve uncertainty and do not invent details omitted by compression."
+        )
+        fallback_messages = _format_sentiment_messages(
+            system_message=compact_system_message,
+            current_date=end_date,
+            instrument_context=instrument_context,
+            messages=state["messages"],
+        )
 
         report_text = invoke_structured_or_freetext(
             structured_llm,
@@ -108,6 +170,7 @@ def create_sentiment_analyst(llm):
             formatted_messages,
             render_sentiment_report,
             "Sentiment Analyst",
+            fallback_prompt=fallback_messages,
         )
 
         return {
@@ -139,8 +202,8 @@ Institutional framing. Fact-driven, slower-moving signal.
 {news_block}
 <end_of_news>
 
-### StockTwits messages — retail-trader social platform indexed by cashtag
-Fast-moving signal. Each message carries a user-labeled sentiment tag (Bullish / Bearish / no-label) plus the message body.
+### StockTwits messages or market-specific sentiment placeholder
+Fast-moving retail signal when the market is supported by StockTwits. For unsupported markets such as China A-shares, this block explicitly says it was skipped and the analysis should rely on A-share news, quotes, capital-flow, and sector sources instead.
 
 <start_of_stocktwits>
 {stocktwits_block}
@@ -156,6 +219,8 @@ Community discussion. Engagement signal via upvote score and comment count. Subr
 ## How to analyze this data (best practices)
 
 1. **Read the StockTwits Bullish/Bearish ratio as a leading retail-sentiment signal.** A 70/30 bullish/bearish split is moderately bullish; ≥90/10 may indicate over-extension and contrarian risk; 50/50 is uncertainty. Sample size matters — base rates on the actual message count, not percentages alone.
+
+If the StockTwits block says it was skipped because the ticker is a China A-share or another unsupported market, treat that as "not applicable", not as a bearish or failed sentiment signal.
 
 2. **Look for cross-source divergences.** If news framing is bearish but StockTwits is overwhelmingly bullish, that mismatch is itself a signal — it can mean retail is leaning into a thesis the news flow hasn't caught up to (or vice versa, that retail is chasing while institutions are cautious).
 

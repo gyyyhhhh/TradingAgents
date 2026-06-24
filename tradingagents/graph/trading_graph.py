@@ -7,7 +7,7 @@ import json
 from datetime import datetime, timedelta
 from typing import Dict, Any, Tuple, List, Optional
 
-import yfinance as yf
+import pandas as pd
 
 logger = logging.getLogger(__name__)
 
@@ -18,13 +18,18 @@ from tradingagents.llm_clients import create_llm_client
 from tradingagents.agents import *
 from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.agents.utils.memory import TradingMemoryLog
-from tradingagents.dataflows.utils import safe_ticker_component
+from tradingagents.dataflows.utils import (
+    ensure_writable_directory,
+    project_local_state_dir,
+    safe_ticker_component,
+)
 from tradingagents.agents.utils.agent_states import (
     AgentState,
     InvestDebateState,
     RiskDebateState,
 )
 from tradingagents.dataflows.config import set_config
+from tradingagents.dataflows.stockstats_utils import load_ohlcv
 
 # Import the new abstract tool methods from agent_utils
 from tradingagents.agents.utils.agent_utils import (
@@ -38,7 +43,8 @@ from tradingagents.agents.utils.agent_utils import (
     get_income_statement,
     get_news,
     get_insider_transactions,
-    get_global_news
+    get_global_news,
+    get_macro_data,
 )
 
 from .checkpointer import checkpoint_step, clear_checkpoint, get_checkpointer, thread_id
@@ -71,12 +77,16 @@ class TradingAgentsGraph:
         self.config = config or DEFAULT_CONFIG
         self.callbacks = callbacks or []
 
-        # Update the interface's config
-        set_config(self.config)
-
-        # Create necessary directories
-        os.makedirs(self.config["data_cache_dir"], exist_ok=True)
+        # Create necessary directories and fall back to project-local cache if
+        # the user-level cache folder is blocked by Windows permissions.
+        self.config["data_cache_dir"] = ensure_writable_directory(
+            self.config["data_cache_dir"],
+            project_local_state_dir("cache"),
+        )
         os.makedirs(self.config["results_dir"], exist_ok=True)
+
+        # Update the interface's config after resolving the cache directory.
+        set_config(self.config)
 
         # Initialize LLMs with provider-specific thinking configuration
         llm_kwargs = self._get_provider_kwargs()
@@ -186,6 +196,7 @@ class TradingAgentsGraph:
                     # News and insider information
                     get_news,
                     get_global_news,
+                    get_macro_data,
                     get_insider_transactions,
                 ]
             ),
@@ -234,11 +245,14 @@ class TradingAgentsGraph:
         """
         try:
             start = datetime.strptime(trade_date, "%Y-%m-%d")
+            if datetime.today().date() < (start + timedelta(days=holding_days)).date():
+                return None, None, None
+
             end = start + timedelta(days=holding_days + 7)  # buffer for weekends/holidays
             end_str = end.strftime("%Y-%m-%d")
 
-            stock = yf.Ticker(ticker).history(start=trade_date, end=end_str)
-            bench = yf.Ticker(benchmark).history(start=trade_date, end=end_str)
+            stock = self._load_return_window(ticker, trade_date, end_str)
+            bench = self._load_return_window(benchmark, trade_date, end_str)
 
             if len(stock) < 2 or len(bench) < 2:
                 return None, None, None
@@ -260,6 +274,19 @@ class TradingAgentsGraph:
                 ticker, trade_date, benchmark, e,
             )
             return None, None, None
+
+    def _load_return_window(self, ticker: str, trade_date: str, end_date: str):
+        """Load a price window through the shared low-rate-limit OHLCV chain."""
+        data = load_ohlcv(ticker, end_date).copy()
+        data["Date"] = pd.to_datetime(data["Date"], errors="coerce")
+        start = pd.Timestamp(trade_date)
+        end = pd.Timestamp(end_date)
+        return (
+            data[(data["Date"] >= start) & (data["Date"] <= end)]
+            .dropna(subset=["Date", "Close"])
+            .sort_values("Date")
+            .reset_index(drop=True)
+        )
 
     def _resolve_pending_entries(self, ticker: str) -> None:
         """Resolve pending log entries for ticker at the start of a new run.
@@ -304,7 +331,7 @@ class TradingAgentsGraph:
     def resolve_instrument_context(self, ticker: str, asset_type: str = "stock") -> str:
         """Resolve ticker identity once and return the full instrument context.
 
-        Deterministic yfinance lookup (cached, fail-open) injected into a
+        Deterministic identity lookup (cached, fail-open) injected into a
         context string so every agent anchors to the real company instead of
         hallucinating one from the price chart (#814). Both the propagate()
         path and the CLI call this so the resolved identity reaches the whole
@@ -367,7 +394,7 @@ class TradingAgentsGraph:
             past_context=past_context,
             instrument_context=instrument_context,
         )
-        args = self.propagator.get_graph_args()
+        args = self.propagator.get_graph_args(self.callbacks)
 
         # Inject thread_id so same ticker+date resumes, different date starts fresh.
         if self.config.get("checkpoint_enabled"):

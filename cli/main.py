@@ -1,6 +1,7 @@
 from typing import Optional
 import os
 import datetime
+import re
 import typer
 import questionary
 from pathlib import Path
@@ -22,6 +23,7 @@ from rich.align import Align
 from rich.rule import Rule
 
 from tradingagents.graph.trading_graph import TradingAgentsGraph
+from tradingagents.localization import is_chinese_output_enabled, maybe_translate_final_state_to_chinese
 from tradingagents.graph.analyst_execution import (
     AnalystWallTimeTracker,
     build_analyst_execution_plan,
@@ -695,9 +697,140 @@ def get_analysis_date():
             )
 
 
+def _clean_markdown_inline(text: str) -> str:
+    """Strip lightweight Markdown markers for Word output."""
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    text = re.sub(r"__(.+?)__", r"\1", text)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    text = re.sub(r"\[(.+?)\]\((.+?)\)", r"\1 (\2)", text)
+    return text.strip()
+
+
+def _parse_markdown_table_row(line: str) -> list[str]:
+    return [_clean_markdown_inline(cell) for cell in line.strip().strip("|").split("|")]
+
+
+def _is_markdown_table_separator(line: str) -> bool:
+    cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+    if not cells:
+        return False
+    return all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells if cell)
+
+
+def save_markdown_report_as_docx(markdown_text: str, docx_path: Path):
+    """Create a Word copy of the consolidated Markdown report."""
+    from docx import Document
+    from docx.shared import Inches, Pt
+
+    document = Document()
+    section = document.sections[0]
+    section.top_margin = Inches(0.75)
+    section.bottom_margin = Inches(0.75)
+    section.left_margin = Inches(0.8)
+    section.right_margin = Inches(0.8)
+
+    styles = document.styles
+    styles["Normal"].font.name = "Calibri"
+    styles["Normal"].font.size = Pt(10.5)
+
+    lines = markdown_text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx].strip()
+
+        if not line:
+            idx += 1
+            continue
+
+        if line.startswith("|") and idx + 1 < len(lines) and _is_markdown_table_separator(lines[idx + 1]):
+            table_lines = []
+            while idx < len(lines) and lines[idx].strip().startswith("|"):
+                if not _is_markdown_table_separator(lines[idx]):
+                    table_lines.append(lines[idx])
+                idx += 1
+
+            rows = [_parse_markdown_table_row(table_line) for table_line in table_lines]
+            rows = [row for row in rows if any(cell for cell in row)]
+            if rows:
+                col_count = max(len(row) for row in rows)
+                table = document.add_table(rows=1, cols=col_count)
+                table.style = "Table Grid"
+                for cell_idx in range(col_count):
+                    table.rows[0].cells[cell_idx].text = rows[0][cell_idx] if cell_idx < len(rows[0]) else ""
+                for row in rows[1:]:
+                    cells = table.add_row().cells
+                    for cell_idx in range(col_count):
+                        cells[cell_idx].text = row[cell_idx] if cell_idx < len(row) else ""
+            continue
+
+        if line.startswith("# "):
+            document.add_heading(_clean_markdown_inline(line[2:]), level=1)
+        elif line.startswith("## "):
+            document.add_heading(_clean_markdown_inline(line[3:]), level=2)
+        elif line.startswith("### "):
+            document.add_heading(_clean_markdown_inline(line[4:]), level=3)
+        elif re.match(r"^[-*]\s+", line):
+            document.add_paragraph(_clean_markdown_inline(re.sub(r"^[-*]\s+", "", line)), style="List Bullet")
+        elif re.match(r"^\d+\.\s+", line):
+            document.add_paragraph(_clean_markdown_inline(re.sub(r"^\d+\.\s+", "", line)), style="List Number")
+        else:
+            document.add_paragraph(_clean_markdown_inline(line))
+
+        idx += 1
+
+    document.save(docx_path)
+
+
+def _report_labels() -> dict[str, str]:
+    if not is_chinese_output_enabled():
+        return {
+            "title": "Trading Analysis Report",
+            "generated": "Generated",
+            "analyst_reports": "I. Analyst Team Reports",
+            "market_analyst": "Market Analyst",
+            "sentiment_analyst": "Sentiment Analyst",
+            "news_analyst": "News Analyst",
+            "fundamentals_analyst": "Fundamentals Analyst",
+            "research_decision": "II. Research Team Decision",
+            "bull_researcher": "Bull Researcher",
+            "bear_researcher": "Bear Researcher",
+            "research_manager": "Research Manager",
+            "trading_plan": "III. Trading Team Plan",
+            "trader": "Trader",
+            "risk_decision": "IV. Risk Management Team Decision",
+            "aggressive_analyst": "Aggressive Analyst",
+            "conservative_analyst": "Conservative Analyst",
+            "neutral_analyst": "Neutral Analyst",
+            "portfolio_decision": "V. Portfolio Manager Decision",
+            "portfolio_manager": "Portfolio Manager",
+        }
+    return {
+        "title": "交易分析报告",
+        "generated": "生成时间",
+        "analyst_reports": "I. 分析师团队报告",
+        "market_analyst": "市场分析师",
+        "sentiment_analyst": "情绪分析师",
+        "news_analyst": "新闻分析师",
+        "fundamentals_analyst": "基本面分析师",
+        "research_decision": "II. 研究团队结论",
+        "bull_researcher": "多头研究员",
+        "bear_researcher": "空头研究员",
+        "research_manager": "研究经理",
+        "trading_plan": "III. 交易团队计划",
+        "trader": "交易员",
+        "risk_decision": "IV. 风险管理团队结论",
+        "aggressive_analyst": "激进风险分析师",
+        "conservative_analyst": "保守风险分析师",
+        "neutral_analyst": "中性风险分析师",
+        "portfolio_decision": "V. 投资组合经理决策",
+        "portfolio_manager": "投资组合经理",
+    }
+
+
 def save_report_to_disk(final_state, ticker: str, save_path: Path):
     """Save complete analysis report to disk with organized subfolders."""
     save_path.mkdir(parents=True, exist_ok=True)
+    labels = _report_labels()
     sections = []
 
     # 1. Analysts
@@ -706,22 +839,22 @@ def save_report_to_disk(final_state, ticker: str, save_path: Path):
     if final_state.get("market_report"):
         analysts_dir.mkdir(exist_ok=True)
         (analysts_dir / "market.md").write_text(final_state["market_report"], encoding="utf-8")
-        analyst_parts.append(("Market Analyst", final_state["market_report"]))
+        analyst_parts.append((labels["market_analyst"], final_state["market_report"]))
     if final_state.get("sentiment_report"):
         analysts_dir.mkdir(exist_ok=True)
         (analysts_dir / "sentiment.md").write_text(final_state["sentiment_report"], encoding="utf-8")
-        analyst_parts.append(("Sentiment Analyst", final_state["sentiment_report"]))
+        analyst_parts.append((labels["sentiment_analyst"], final_state["sentiment_report"]))
     if final_state.get("news_report"):
         analysts_dir.mkdir(exist_ok=True)
         (analysts_dir / "news.md").write_text(final_state["news_report"], encoding="utf-8")
-        analyst_parts.append(("News Analyst", final_state["news_report"]))
+        analyst_parts.append((labels["news_analyst"], final_state["news_report"]))
     if final_state.get("fundamentals_report"):
         analysts_dir.mkdir(exist_ok=True)
         (analysts_dir / "fundamentals.md").write_text(final_state["fundamentals_report"], encoding="utf-8")
-        analyst_parts.append(("Fundamentals Analyst", final_state["fundamentals_report"]))
+        analyst_parts.append((labels["fundamentals_analyst"], final_state["fundamentals_report"]))
     if analyst_parts:
         content = "\n\n".join(f"### {name}\n{text}" for name, text in analyst_parts)
-        sections.append(f"## I. Analyst Team Reports\n\n{content}")
+        sections.append(f"## {labels['analyst_reports']}\n\n{content}")
 
     # 2. Research
     if final_state.get("investment_debate_state"):
@@ -731,25 +864,25 @@ def save_report_to_disk(final_state, ticker: str, save_path: Path):
         if debate.get("bull_history"):
             research_dir.mkdir(exist_ok=True)
             (research_dir / "bull.md").write_text(debate["bull_history"], encoding="utf-8")
-            research_parts.append(("Bull Researcher", debate["bull_history"]))
+            research_parts.append((labels["bull_researcher"], debate["bull_history"]))
         if debate.get("bear_history"):
             research_dir.mkdir(exist_ok=True)
             (research_dir / "bear.md").write_text(debate["bear_history"], encoding="utf-8")
-            research_parts.append(("Bear Researcher", debate["bear_history"]))
+            research_parts.append((labels["bear_researcher"], debate["bear_history"]))
         if debate.get("judge_decision"):
             research_dir.mkdir(exist_ok=True)
             (research_dir / "manager.md").write_text(debate["judge_decision"], encoding="utf-8")
-            research_parts.append(("Research Manager", debate["judge_decision"]))
+            research_parts.append((labels["research_manager"], debate["judge_decision"]))
         if research_parts:
             content = "\n\n".join(f"### {name}\n{text}" for name, text in research_parts)
-            sections.append(f"## II. Research Team Decision\n\n{content}")
+            sections.append(f"## {labels['research_decision']}\n\n{content}")
 
     # 3. Trading
     if final_state.get("trader_investment_plan"):
         trading_dir = save_path / "3_trading"
         trading_dir.mkdir(exist_ok=True)
         (trading_dir / "trader.md").write_text(final_state["trader_investment_plan"], encoding="utf-8")
-        sections.append(f"## III. Trading Team Plan\n\n### Trader\n{final_state['trader_investment_plan']}")
+        sections.append(f"## {labels['trading_plan']}\n\n### {labels['trader']}\n{final_state['trader_investment_plan']}")
 
     # 4. Risk Management
     if final_state.get("risk_debate_state"):
@@ -759,30 +892,54 @@ def save_report_to_disk(final_state, ticker: str, save_path: Path):
         if risk.get("aggressive_history"):
             risk_dir.mkdir(exist_ok=True)
             (risk_dir / "aggressive.md").write_text(risk["aggressive_history"], encoding="utf-8")
-            risk_parts.append(("Aggressive Analyst", risk["aggressive_history"]))
+            risk_parts.append((labels["aggressive_analyst"], risk["aggressive_history"]))
         if risk.get("conservative_history"):
             risk_dir.mkdir(exist_ok=True)
             (risk_dir / "conservative.md").write_text(risk["conservative_history"], encoding="utf-8")
-            risk_parts.append(("Conservative Analyst", risk["conservative_history"]))
+            risk_parts.append((labels["conservative_analyst"], risk["conservative_history"]))
         if risk.get("neutral_history"):
             risk_dir.mkdir(exist_ok=True)
             (risk_dir / "neutral.md").write_text(risk["neutral_history"], encoding="utf-8")
-            risk_parts.append(("Neutral Analyst", risk["neutral_history"]))
+            risk_parts.append((labels["neutral_analyst"], risk["neutral_history"]))
         if risk_parts:
             content = "\n\n".join(f"### {name}\n{text}" for name, text in risk_parts)
-            sections.append(f"## IV. Risk Management Team Decision\n\n{content}")
+            sections.append(f"## {labels['risk_decision']}\n\n{content}")
 
         # 5. Portfolio Manager
         if risk.get("judge_decision"):
             portfolio_dir = save_path / "5_portfolio"
             portfolio_dir.mkdir(exist_ok=True)
             (portfolio_dir / "decision.md").write_text(risk["judge_decision"], encoding="utf-8")
-            sections.append(f"## V. Portfolio Manager Decision\n\n### Portfolio Manager\n{risk['judge_decision']}")
+            sections.append(f"## {labels['portfolio_decision']}\n\n### {labels['portfolio_manager']}\n{risk['judge_decision']}")
 
     # Write consolidated report
-    header = f"# Trading Analysis Report: {ticker}\n\nGenerated: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
-    (save_path / "complete_report.md").write_text(header + "\n\n".join(sections), encoding="utf-8")
-    return save_path / "complete_report.md"
+    header = f"# {labels['title']}: {ticker}\n\n{labels['generated']}: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+    report_text = header + "\n\n".join(sections)
+    markdown_path = save_path / "complete_report.md"
+    docx_path = save_path / "complete_report.docx"
+    markdown_path.write_text(report_text, encoding="utf-8")
+    save_markdown_report_as_docx(report_text, docx_path)
+    return markdown_path
+
+
+def save_runtime_report_sections(final_state, report_dir: Path):
+    """Persist translated final-state report sections to the live report dir."""
+    section_values = {
+        "market_report": final_state.get("market_report"),
+        "sentiment_report": final_state.get("sentiment_report"),
+        "news_report": final_state.get("news_report"),
+        "fundamentals_report": final_state.get("fundamentals_report"),
+        "trader_investment_plan": final_state.get("trader_investment_plan"),
+        "final_trade_decision": final_state.get("final_trade_decision"),
+    }
+
+    debate = final_state.get("investment_debate_state") or {}
+    if isinstance(debate, dict) and debate.get("judge_decision"):
+        section_values["investment_plan"] = debate["judge_decision"]
+
+    for section_name, content in section_values.items():
+        if isinstance(content, str) and content.strip():
+            (report_dir / f"{section_name}.md").write_text(content, encoding="utf-8")
 
 
 def display_complete_report(final_state):
@@ -918,11 +1075,16 @@ def extract_content_string(content):
     Returns None if no meaningful text content is found.
     """
     import ast
+    import pandas as pd
 
     def is_empty(val):
         """Check if value is empty using Python's truthiness."""
-        if val is None or val == '':
+        if val is None:
             return True
+        if isinstance(val, pd.DataFrame):
+            return val.empty
+        if isinstance(val, pd.Series):
+            return val.empty
         if isinstance(val, str):
             s = val.strip()
             if not s:
@@ -931,6 +1093,11 @@ def extract_content_string(content):
                 return not bool(ast.literal_eval(s))
             except (ValueError, SyntaxError):
                 return False  # Can't parse = real text
+        if hasattr(val, "empty"):
+            try:
+                return bool(val.empty)
+            except Exception:
+                return False
         return not bool(val)
 
     if is_empty(content):
@@ -1258,6 +1425,9 @@ def run_analysis(checkpoint: bool = False):
 
         update_display(layout, stats_handler=stats_handler, start_time=start_time)
 
+    final_state = maybe_translate_final_state_to_chinese(final_state, config, console=console)
+    save_runtime_report_sections(final_state, report_dir)
+
     # Post-analysis prompts (outside Live context for clean interaction)
     console.print("\n[bold cyan]Analysis Complete![/bold cyan]\n")
     console.print(f"[dim]{analyst_wall_time_tracker.format_summary()}[/dim]")
@@ -1276,6 +1446,9 @@ def run_analysis(checkpoint: bool = False):
             report_file = save_report_to_disk(final_state, selections["ticker"], save_path)
             console.print(f"\n[green]✓ Report saved to:[/green] {save_path.resolve()}")
             console.print(f"  [dim]Complete report:[/dim] {report_file.name}")
+            docx_file = save_path / "complete_report.docx"
+            if docx_file.exists():
+                console.print(f"  [dim]Word report:[/dim] {docx_file.name}")
         except Exception as e:
             console.print(f"[red]Error saving report: {e}[/red]")
 

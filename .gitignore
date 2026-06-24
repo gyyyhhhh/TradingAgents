@@ -9,6 +9,10 @@ __pycache__/
 # Distribution / packaging
 .Python
 build/
+node_modules/
+webui/frontend/node_modules/
+webui/frontend/test-artifacts/
+*.tsbuildinfo
 develop-eggs/
 dist/
 downloads/
@@ -217,6 +221,10 @@ __marimo__/
 
 # Cache
 **/data_cache/
+.vendor_cache/
+local_state/
+.agents/
+webui/.jobs/
 
 # Enterprise env file (secrets) and generated run reports
 .env.enterprise

@@ -2,10 +2,11 @@
 
 import os
 import unittest
+from unittest import mock
 
 import pytest
 
-from tradingagents.dataflows.utils import safe_ticker_component
+from tradingagents.dataflows.utils import public_data_timeout, safe_ticker_component
 
 
 @pytest.mark.unit
@@ -51,6 +52,40 @@ class TestSafeTickerComponent(unittest.TestCase):
         ticker = safe_ticker_component("AAPL")
         joined = os.path.realpath(os.path.join(base, f"{ticker}.csv"))
         self.assertTrue(joined.startswith(base + os.sep))
+
+
+@pytest.mark.unit
+class TestPublicDataTimeout(unittest.TestCase):
+    def test_accepts_seconds_alias(self):
+        with mock.patch.dict(
+            os.environ,
+            {"TRADINGAGENTS_PUBLIC_DATA_TIMEOUT_SECONDS": "4"},
+            clear=False,
+        ):
+            with mock.patch.dict(os.environ, {"TRADINGAGENTS_PUBLIC_DATA_TIMEOUT": ""}, clear=False):
+                self.assertEqual(public_data_timeout(12.0), 4.0)
+
+    def test_primary_timeout_env_wins_over_alias(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "TRADINGAGENTS_PUBLIC_DATA_TIMEOUT": "3",
+                "TRADINGAGENTS_PUBLIC_DATA_TIMEOUT_SECONDS": "9",
+            },
+            clear=False,
+        ):
+            self.assertEqual(public_data_timeout(12.0), 3.0)
+
+    def test_invalid_timeout_uses_default(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "TRADINGAGENTS_PUBLIC_DATA_TIMEOUT": "",
+                "TRADINGAGENTS_PUBLIC_DATA_TIMEOUT_SECONDS": "bad",
+            },
+            clear=False,
+        ):
+            self.assertEqual(public_data_timeout(5.0), 5.0)
 
 
 if __name__ == "__main__":

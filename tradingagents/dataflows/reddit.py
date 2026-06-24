@@ -129,20 +129,32 @@ def _fetch_subreddit(
             payload = json.loads(resp.read())
         children = (payload.get("data") or {}).get("children") or []
         return [c.get("data", {}) for c in children if isinstance(c, dict)]
-    except (HTTPError, URLError, json.JSONDecodeError, TimeoutError) as exc:
+    except HTTPError as exc:
+        if exc.code == 429:
+            logger.warning(
+                "Reddit JSON fetch rate-limited for r/%s · %s: %s — skipping Reddit fallback for this subreddit.",
+                sub, ticker, exc,
+            )
+            return []
         logger.warning(
             "Reddit JSON fetch failed for r/%s · %s: %s — falling back to RSS feed.",
             sub, ticker, exc,
         )
-        return _fetch_subreddit_rss(ticker, sub, limit, timeout)
+        return _fetch_subreddit_rss(ticker, sub, limit, min(timeout, 4.0))
+    except (URLError, json.JSONDecodeError, TimeoutError) as exc:
+        logger.warning(
+            "Reddit JSON fetch failed for r/%s · %s: %s — falling back to RSS feed.",
+            sub, ticker, exc,
+        )
+        return _fetch_subreddit_rss(ticker, sub, limit, min(timeout, 4.0))
 
 
 def fetch_reddit_posts(
     ticker: str,
     subreddits: Iterable[str] = DEFAULT_SUBREDDITS,
-    limit_per_sub: int = 5,
-    timeout: float = 10.0,
-    inter_request_delay: float = 0.4,
+    limit_per_sub: int = 3,
+    timeout: float = 4.0,
+    inter_request_delay: float = 0.15,
 ) -> str:
     """Fetch recent Reddit posts mentioning ``ticker`` across finance
     subreddits and return them as a formatted plaintext block.

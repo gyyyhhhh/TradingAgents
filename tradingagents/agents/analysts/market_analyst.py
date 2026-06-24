@@ -1,4 +1,5 @@
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from datetime import datetime, timedelta
 from tradingagents.agents.utils.agent_utils import (
     get_instrument_context_from_state,
     get_indicators,
@@ -9,11 +10,142 @@ from tradingagents.agents.utils.agent_utils import (
 from tradingagents.dataflows.config import get_config
 
 
+_PREFETCH_INDICATORS = (
+    "close_10_ema",
+    "close_50_sma",
+    "close_200_sma",
+    "rsi",
+    "macd",
+    "atr",
+    "boll_ub",
+    "boll_lb",
+)
+
+
+def _truncate_block(text: str, max_chars: int = 14000) -> str:
+    text = str(text or "").strip()
+    if len(text) <= max_chars:
+        return text
+    head = text[: max_chars // 2].rstrip()
+    tail = text[-max_chars // 2 :].lstrip()
+    return f"{head}\n\n<market prefetch truncated: middle omitted>\n\n{tail}"
+
+
+def _compact_market_output(text: str, max_chars: int = 1500) -> str:
+    """Keep source notes and latest rows instead of dumping full time series."""
+    text = str(text or "").strip()
+    if len(text) <= max_chars:
+        return text
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return text[:max_chars].rstrip()
+    head = lines[:8]
+    tail = lines[-35:]
+    compact = "\n".join(
+        [
+            *head,
+            "",
+            "<market data compacted: middle rows omitted, latest rows kept>",
+            "",
+            *tail,
+        ]
+    ).strip()
+    if len(compact) <= max_chars:
+        return compact
+    marker = "<market data compacted: middle rows omitted, latest rows kept>"
+    if max_chars <= len(marker) + 2:
+        return marker[:max_chars]
+    tail_budget = max_chars - len(marker) - 2
+    return f"{marker}\n{compact[-tail_budget:].lstrip()}"
+
+
+def _start_date(curr_date: str, lookback_days: int = 180) -> str:
+    try:
+        current = datetime.strptime(str(curr_date)[:10], "%Y-%m-%d")
+    except ValueError:
+        current = datetime.today()
+    return (current - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+
+
+def _tool_call(tool_obj, payload: dict) -> str:
+    return str(tool_obj.invoke(payload))
+
+
+def _is_useful_market_output(output: str) -> bool:
+    text = str(output or "").strip().lower()
+    if not text:
+        return False
+    bad_markers = (
+        "no data",
+        "not found",
+        "unavailable",
+        "error",
+        "failed",
+        "exception",
+        "rate limited",
+        "too many requests",
+        "empty dataframe",
+        "数据不足",
+        "暂无数据",
+        "不可用",
+        "失败",
+        "限流",
+    )
+    return not any(marker in text for marker in bad_markers)
+
+
+def _build_prefetched_market_block(ticker: str, curr_date: str) -> tuple[str, bool]:
+    sections: list[str] = []
+    success_count = 0
+    start_date = _start_date(curr_date)
+
+    calls = [
+        (
+            "Verified market snapshot",
+            get_verified_market_snapshot,
+            {"symbol": ticker, "curr_date": curr_date, "look_back_days": 30},
+        ),
+        (
+            "OHLCV history",
+            get_stock_data,
+            {"symbol": ticker, "start_date": start_date, "end_date": curr_date},
+        ),
+    ]
+    for indicator in _PREFETCH_INDICATORS:
+        calls.append(
+            (
+                f"Indicator: {indicator}",
+                get_indicators,
+                {
+                    "symbol": ticker,
+                    "indicator": indicator,
+                    "curr_date": curr_date,
+                    "look_back_days": 90,
+                },
+            )
+        )
+
+    for label, tool_obj, payload in calls:
+        try:
+            output = _tool_call(tool_obj, payload)
+            if _is_useful_market_output(output):
+                success_count += 1
+            sections.append(f"### {label}\n{_compact_market_output(output)}")
+        except Exception as exc:  # noqa: BLE001 - fail open to legacy tool path
+            sections.append(f"### {label}\n<unavailable: {exc}>")
+
+    block = "\n\n".join(sections)
+    return _truncate_block(block), success_count >= 3
+
+
 def create_market_analyst(llm):
 
     def market_analyst_node(state):
         current_date = state["trade_date"]
+        ticker = state["company_of_interest"]
         instrument_context = get_instrument_context_from_state(state)
+        config = get_config()
+        use_prefetch = bool(config.get("market_prefetch_enabled", False))
 
         tools = [
             get_stock_data,
@@ -55,6 +187,25 @@ Write a very detailed and nuanced report of the trends you observe. Provide spec
             + get_language_instruction()
         )
 
+        use_prefetch_fast_path = False
+        if use_prefetch:
+            prefetch_block, has_prefetch = _build_prefetched_market_block(ticker, current_date)
+            if has_prefetch:
+                use_prefetch_fast_path = True
+                system_message += f"""
+
+## Deterministic market data prefetch
+
+The following market data was collected before this LLM call. Treat the verified
+snapshot as the source of truth for exact price, OHLCV, and indicator claims.
+Do not request additional tools in this fast path; if a field is unavailable,
+state the limitation and continue with the available verified data.
+
+<prefetched_market_data>
+{prefetch_block}
+</prefetched_market_data>
+"""
+
         prompt = ChatPromptTemplate.from_messages(
             [
                 (
@@ -73,17 +224,23 @@ Write a very detailed and nuanced report of the trends you observe. Provide spec
         )
 
         prompt = prompt.partial(system_message=system_message)
-        prompt = prompt.partial(tool_names=", ".join([tool.name for tool in tools]))
+        tool_names_text = (
+            "none; deterministic market data was prefetched"
+            if use_prefetch_fast_path
+            else ", ".join([tool.name for tool in tools])
+        )
+        prompt = prompt.partial(tool_names=tool_names_text)
         prompt = prompt.partial(current_date=current_date)
         prompt = prompt.partial(instrument_context=instrument_context)
 
-        chain = prompt | llm.bind_tools(tools)
+        runnable_llm = llm if use_prefetch_fast_path else llm.bind_tools(tools)
+        chain = prompt | runnable_llm
 
         result = chain.invoke(state["messages"])
 
         report = ""
 
-        if len(result.tool_calls) == 0:
+        if len(getattr(result, "tool_calls", []) or []) == 0:
             report = result.content
 
         return {

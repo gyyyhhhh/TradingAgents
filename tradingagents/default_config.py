@@ -1,6 +1,10 @@
 import os
 
 _TRADINGAGENTS_HOME = os.path.join(os.path.expanduser("~"), ".tradingagents")
+_TRADINGAGENTS_LOCALAPPDATA_HOME = os.path.join(
+    os.environ.get("LOCALAPPDATA", _TRADINGAGENTS_HOME),
+    "TradingAgents",
+)
 
 # Single source of truth for env-var → config-key overrides. To expose
 # a new config key for environment-based override, add a row here — no
@@ -13,11 +17,18 @@ _ENV_OVERRIDES = {
     "TRADINGAGENTS_QUICK_THINK_LLM":      "quick_think_llm",
     "TRADINGAGENTS_LLM_BACKEND_URL":      "backend_url",
     "TRADINGAGENTS_OUTPUT_LANGUAGE":      "output_language",
+    "TRADINGAGENTS_AUTO_TRANSLATE_TO_CHINESE": "auto_translate_to_chinese",
     "TRADINGAGENTS_MAX_DEBATE_ROUNDS":    "max_debate_rounds",
     "TRADINGAGENTS_MAX_RISK_ROUNDS":      "max_risk_discuss_rounds",
     "TRADINGAGENTS_CHECKPOINT_ENABLED":   "checkpoint_enabled",
     "TRADINGAGENTS_BENCHMARK_TICKER":     "benchmark_ticker",
     "TRADINGAGENTS_TEMPERATURE":          "temperature",
+    "TRADINGAGENTS_TRADE_COMMITTEE_ENABLED": "trade_committee_enabled",
+    "TRADINGAGENTS_ENABLE_REDDIT":        "enable_reddit_sentiment",
+    "TRADINGAGENTS_MARKET_PREFETCH_ENABLED": "market_prefetch_enabled",
+    "TRADINGAGENTS_NEWS_PREFETCH_ENABLED": "news_prefetch_enabled",
+    "TRADINGAGENTS_NEWS_PREFETCH_CALL_TIMEOUT_SECONDS": "news_prefetch_call_timeout_seconds",
+    "TRADINGAGENTS_NEWS_PREFETCH_MACRO_SERIES": "news_prefetch_macro_series",
 }
 
 
@@ -45,7 +56,7 @@ def _apply_env_overrides(config: dict) -> dict:
 DEFAULT_CONFIG = _apply_env_overrides({
     "project_dir": os.path.abspath(os.path.join(os.path.dirname(__file__), ".")),
     "results_dir": os.getenv("TRADINGAGENTS_RESULTS_DIR", os.path.join(_TRADINGAGENTS_HOME, "logs")),
-    "data_cache_dir": os.getenv("TRADINGAGENTS_CACHE_DIR", os.path.join(_TRADINGAGENTS_HOME, "cache")),
+    "data_cache_dir": os.getenv("TRADINGAGENTS_CACHE_DIR", os.path.join(_TRADINGAGENTS_LOCALAPPDATA_HOME, "cache")),
     "memory_log_path": os.getenv("TRADINGAGENTS_MEMORY_LOG_PATH", os.path.join(_TRADINGAGENTS_HOME, "memory", "trading_memory.md")),
     # Optional cap on the number of resolved memory log entries. When set,
     # the oldest resolved entries are pruned once this limit is exceeded.
@@ -75,12 +86,27 @@ DEFAULT_CONFIG = _apply_env_overrides({
     "checkpoint_enabled": False,
     # Output language for analyst reports and final decision
     # Internal agent debate stays in English for reasoning quality
-    "output_language": "English",
+    "output_language": "Chinese",
+    "auto_translate_to_chinese": True,
     # Debate and discussion settings
     "max_debate_rounds": 1,
     "max_risk_discuss_rounds": 1,
     "max_recur_limit": 100,
     "analyst_concurrency_limit": 1,
+    # Prefetch deterministic OHLCV/indicator/verification data for Market
+    # Analyst before the LLM call. This avoids the slow initial tool-selection
+    # loop while preserving verified market evidence; set env var to false to
+    # force the legacy tool-calling path.
+    "market_prefetch_enabled": True,
+    # Prefetch ticker news, global news, and FRED macro context before the
+    # News Analyst LLM call. This keeps the same evidence chain but avoids
+    # long-running LangGraph tool nodes when public news endpoints stall.
+    "news_prefetch_enabled": True,
+    "news_prefetch_call_timeout_seconds": 8.0,
+    "news_prefetch_macro_series": "DGS10,T10Y2Y,VIXCLS,DCOILWTICO,DTWEXBGS",
+    # Recommendation module: run the team consensus meeting that lets
+    # analysts jointly refine entry, stop-loss, take-profit, and validity.
+    "trade_committee_enabled": True,
     # News / data fetching parameters
     # Increase for longer lookback strategies or to broaden macro coverage;
     # decrease to reduce token usage in agent prompts.
@@ -96,17 +122,23 @@ DEFAULT_CONFIG = _apply_env_overrides({
         "ECB Bank of England BOJ central bank policy",
         "oil commodities supply chain energy",
     ],
+    # Reddit is useful when reachable, but its public endpoints frequently
+    # return 403/429 and can stall long recommendation runs. Keep it opt-in.
+    "enable_reddit_sentiment": False,
     # Data vendor configuration
     # Category-level configuration (default for all tools in category)
     "data_vendors": {
-        "core_stock_apis": "yfinance",       # Options: alpha_vantage, yfinance
-        "technical_indicators": "yfinance",  # Options: alpha_vantage, yfinance
-        "fundamental_data": "yfinance",      # Options: alpha_vantage, yfinance
-        "news_data": "yfinance",             # Options: alpha_vantage, yfinance
+        "core_stock_apis": "tencent_us,nasdaq,stooq,yfinance,alpha_vantage",
+        # The indicator tool keeps the yfinance adapter name for stockstats
+        # compatibility, but its OHLCV loader now tries low-limit sources first.
+        "technical_indicators": "yfinance,alpha_vantage",
+        "fundamental_data": "sec,nasdaq,yfinance,alpha_vantage",
+        "news_data": "rsshub,gdelt,yfinance,alpha_vantage",
+        "macro_data": "fred",
     },
     # Tool-level configuration (takes precedence over category-level)
     "tool_vendors": {
-        # Example: "get_stock_data": "alpha_vantage",  # Override category default
+        "get_insider_transactions": "sec,yfinance,alpha_vantage",
     },
     # Benchmark for alpha calculation in the reflection layer.
     # ``benchmark_ticker`` (when set) overrides the suffix map for all

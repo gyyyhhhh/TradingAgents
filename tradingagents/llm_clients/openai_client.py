@@ -1,13 +1,111 @@
 import os
+import logging
+import random
+import time
 from typing import Any, Optional
 
+import httpx
 from langchain_core.messages import AIMessage
 from langchain_openai import ChatOpenAI
 
 from .api_key_env import get_api_key_env
 from .base_client import BaseLLMClient, normalize_content
 from .capabilities import get_capabilities
+from .structured_emulation import PromptStructuredOutputRunnable
 from .validators import validate_model
+
+
+logger = logging.getLogger(__name__)
+
+
+_TRANSIENT_LLM_ERROR_MARKERS = (
+    "504",
+    "502",
+    "503",
+    "gateway_timeout",
+    "gateway timeout",
+    "upstream timeout",
+    "timeout while processing",
+    "timed out",
+    "readtimeout",
+    "connection error",
+    "apiconnectionerror",
+    "temporarily unavailable",
+    "service unavailable",
+)
+
+
+def _env_int(name: str, default: int, *, minimum: int = 0, maximum: int = 8) -> int:
+    try:
+        return max(minimum, min(maximum, int(os.environ.get(name, str(default)))))
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float, *, minimum: float = 0.0, maximum: float = 60.0) -> float:
+    try:
+        return max(minimum, min(maximum, float(os.environ.get(name, str(default)))))
+    except ValueError:
+        return default
+
+
+def is_transient_llm_error(exc: Exception | str) -> bool:
+    text = str(exc).lower()
+    return any(marker in text for marker in _TRANSIENT_LLM_ERROR_MARKERS)
+
+
+def _invoke_with_transient_retries(call, *, model_name: str):
+    retries = _env_int("TRADINGAGENTS_LLM_TRANSIENT_RETRIES", 2, minimum=0, maximum=5)
+    base_delay = _env_float("TRADINGAGENTS_LLM_TRANSIENT_BACKOFF_SECONDS", 2.0, minimum=0.0, maximum=30.0)
+    for attempt in range(retries + 1):
+        try:
+            return call()
+        except Exception as exc:
+            if attempt >= retries or not is_transient_llm_error(exc):
+                raise
+            delay = min(30.0, base_delay * (2 ** attempt)) + random.uniform(0.0, min(0.5, base_delay))
+            logger.warning(
+                "LLM transient error for %s (%s); retrying in %.1fs (%d/%d)",
+                model_name,
+                exc,
+                delay,
+                attempt + 1,
+                retries,
+            )
+            if delay > 0:
+                time.sleep(delay)
+
+
+def _coerce_nonstandard_chat_response(response: Any, model_name: str) -> Any:
+    """Turn relay responses that are plain text into OpenAI chat shape.
+
+    Some OpenAI-compatible gateways occasionally return a bare string or a
+    light object without ``model_dump``. LangChain's ``ChatOpenAI`` assumes
+    either a dict or an OpenAI SDK BaseModel and otherwise crashes with
+    ``'str' object has no attribute 'model_dump'`` before our agent fallback
+    can run. Coerce only those nonstandard responses; normal SDK responses
+    are passed through unchanged so parsed/tool metadata is preserved.
+    """
+    if isinstance(response, dict) or hasattr(response, "model_dump"):
+        return response
+    content = getattr(response, "content", None)
+    if content is None:
+        content = getattr(response, "text", None)
+    if isinstance(content, list):
+        content = normalize_content(AIMessage(content=content)).content
+    if content is None:
+        content = str(response)
+    return {
+        "id": "nonstandard-relay-response",
+        "model": model_name,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": str(content)},
+                "finish_reason": "stop",
+            }
+        ],
+    }
 
 
 class NormalizedChatOpenAI(ChatOpenAI):
@@ -30,7 +128,17 @@ class NormalizedChatOpenAI(ChatOpenAI):
     """
 
     def invoke(self, input, config=None, **kwargs):
-        return normalize_content(super().invoke(input, config, **kwargs))
+        response = _invoke_with_transient_retries(
+            lambda: super(NormalizedChatOpenAI, self).invoke(input, config, **kwargs),
+            model_name=self.model_name,
+        )
+        return normalize_content(response)
+
+    def _create_chat_result(self, response, generation_info=None):
+        return super()._create_chat_result(
+            _coerce_nonstandard_chat_response(response, self.model_name),
+            generation_info,
+        )
 
     def with_structured_output(self, schema, *, method=None, **kwargs):
         caps = get_capabilities(self.model_name)
@@ -46,6 +154,23 @@ class NormalizedChatOpenAI(ChatOpenAI):
         if method == "function_calling" and not caps.supports_tool_choice:
             kwargs.setdefault("tool_choice", None)
         return super().with_structured_output(schema, method=method, **kwargs)
+
+
+class OpenAICompatibleChatOpenAI(NormalizedChatOpenAI):
+    """ChatOpenAI variant for generic OpenAI-compatible gateways.
+
+    Some API relay services advertise OpenAI compatibility but return shapes
+    that break LangChain's structured-output parser, commonly surfacing as
+    ``'str' object has no attribute 'model_dump'``. Keep structured agents on
+    a typed path by emulating structured output at the prompt layer and
+    validating the JSON locally.
+    """
+
+    def with_structured_output(self, schema, *, method=None, **kwargs):
+        return PromptStructuredOutputRunnable(self, schema, "openai-compatible")
+
+
+PlainTextOnlyChatOpenAI = OpenAICompatibleChatOpenAI
 
 
 def _input_to_messages(input_: Any) -> list:
@@ -92,6 +217,7 @@ class DeepSeekChatOpenAI(NormalizedChatOpenAI):
         return payload
 
     def _create_chat_result(self, response, generation_info=None):
+        response = _coerce_nonstandard_chat_response(response, self.model_name)
         chat_result = super()._create_chat_result(response, generation_info)
         response_dict = (
             response
@@ -155,6 +281,7 @@ _PASSTHROUGH_KWARGS = (
 # credentials (#758).
 _PROVIDER_BASE_URL = {
     "xai":        "https://api.x.ai/v1",
+    "openai-compatible": None,
     "deepseek":   "https://api.deepseek.com",
     "qwen":       "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
     "qwen-cn":    "https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -205,6 +332,7 @@ class OpenAIClient(BaseLLMClient):
     def get_llm(self) -> Any:
         """Return configured ChatOpenAI instance."""
         self.warn_if_unknown_model()
+        caps = get_capabilities(self.model)
         llm_kwargs = {"model": self.model}
 
         # Provider-specific base URL and auth. An explicit base_url on the
@@ -238,11 +366,22 @@ class OpenAIClient(BaseLLMClient):
         if self.provider == "openai":
             llm_kwargs["use_responses_api"] = True
 
+        # Ollama runs on localhost by default. On Windows, httpx/OpenAI SDK
+        # honors proxy environment variables unless told otherwise, which can
+        # route localhost tool-calling requests through a proxy and produce
+        # opaque 502 errors. Keep this scoped to Ollama so cloud providers
+        # still follow the user's normal proxy settings.
+        if self.provider == "ollama":
+            llm_kwargs.setdefault("http_client", httpx.Client(trust_env=False))
+            llm_kwargs.setdefault("http_async_client", httpx.AsyncClient(trust_env=False))
+
         # Provider-specific quirks live in their own subclasses so the
         # base NormalizedChatOpenAI stays free of provider branches.
-        if self.provider == "deepseek":
+        if self.provider == "openai-compatible":
+            chat_cls = OpenAICompatibleChatOpenAI
+        elif caps.requires_reasoning_content_roundtrip:
             chat_cls = DeepSeekChatOpenAI
-        elif self.provider in ("minimax", "minimax-cn"):
+        elif self.provider in ("minimax", "minimax-cn") or caps.requires_reasoning_split:
             chat_cls = MinimaxChatOpenAI
         else:
             chat_cls = NormalizedChatOpenAI

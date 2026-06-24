@@ -10,12 +10,25 @@ claim. Deterministic, no LLM involved.
 
 from __future__ import annotations
 
+import os
 from typing import Iterable, Optional
 
 import pandas as pd
 from stockstats import wrap
 
+from tradingagents.dataflows.a_share import get_a_share_realtime_quote
+from tradingagents.dataflows.binance_public import fetch_binance_quote
+from tradingagents.dataflows.nasdaq import fetch_nasdaq_quote
+from tradingagents.dataflows.okx import fetch_okx_ticker
+from tradingagents.dataflows.sina_quote import fetch_sina_hk_quote, fetch_sina_us_quote
 from tradingagents.dataflows.stockstats_utils import load_ohlcv
+from tradingagents.dataflows.symbol_utils import (
+    NoMarketDataError,
+    is_a_share_symbol,
+    normalize_symbol,
+)
+from tradingagents.dataflows.tencent_hk import fetch_tencent_hk_quote
+from tradingagents.dataflows.tencent_us import fetch_tencent_us_quote
 
 # A fixed, common indicator set so the snapshot is the same shape every run.
 DEFAULT_SNAPSHOT_INDICATORS: tuple[str, ...] = (
@@ -23,6 +36,67 @@ DEFAULT_SNAPSHOT_INDICATORS: tuple[str, ...] = (
     "rsi", "boll", "boll_ub", "boll_lb",
     "macd", "macds", "macdh", "atr",
 )
+
+_LIVE_QUOTE_CACHE_TTL_SECONDS = 60
+_LIVE_QUOTE_CACHE: dict[str, tuple[float, dict]] = {}
+_LIVE_QUOTE_SOURCE_COOLDOWNS: dict[tuple[str, str], tuple[float, str]] = {}
+
+
+def _live_quote_cooldown_seconds() -> int:
+    raw = os.environ.get("TRADINGAGENTS_LIVE_QUOTE_COOLDOWN_SECONDS", "300")
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 300
+
+
+def _clear_live_quote_state() -> None:
+    """Test helper: clear live-quote success cache and failure cooldowns."""
+    _LIVE_QUOTE_CACHE.clear()
+    _LIVE_QUOTE_SOURCE_COOLDOWNS.clear()
+
+
+def _mark_live_quote_cooldown(symbol_key: str, source: str, reason: Exception) -> None:
+    seconds = _live_quote_cooldown_seconds()
+    if seconds <= 0:
+        return
+    _LIVE_QUOTE_SOURCE_COOLDOWNS[(symbol_key, source)] = (
+        pd.Timestamp.now().timestamp() + seconds,
+        str(reason)[:240],
+    )
+
+
+def _live_quote_cooldown(symbol_key: str, source: str) -> tuple[int, str] | None:
+    key = (symbol_key, source)
+    value = _LIVE_QUOTE_SOURCE_COOLDOWNS.get(key)
+    if value is None:
+        return None
+    until, reason = value
+    remaining = int(max(0, until - pd.Timestamp.now().timestamp()))
+    if remaining <= 0:
+        _LIVE_QUOTE_SOURCE_COOLDOWNS.pop(key, None)
+        return None
+    return remaining, reason
+
+
+def get_live_quote_cooldown_snapshot() -> list[dict]:
+    """Return active per-symbol live quote source cooldowns for diagnostics."""
+    rows: list[dict] = []
+    for (symbol, source), (_until, _reason) in list(_LIVE_QUOTE_SOURCE_COOLDOWNS.items()):
+        active = _live_quote_cooldown(symbol, source)
+        if active is None:
+            continue
+        remaining, reason = active
+        rows.append(
+            {
+                "scope": "live_quote_snapshot",
+                "symbol": symbol,
+                "source": source,
+                "remaining_seconds": remaining,
+                "reason": reason,
+            }
+        )
+    return sorted(rows, key=lambda item: (str(item["symbol"]), str(item["source"])))
 
 
 def _verified_rows(symbol: str, curr_date: str) -> pd.DataFrame:
@@ -57,6 +131,134 @@ def _fmt(value) -> str:
     if isinstance(value, float):
         return f"{value:.2f}"
     return str(value)
+
+
+def _is_crypto_symbol(symbol: str) -> bool:
+    canonical = normalize_symbol(str(symbol or "")).upper().replace("/", "-")
+    if "-" not in canonical:
+        return False
+    base, quote = canonical.split("-", 1)
+    return bool(base) and quote in {"USD", "USDT", "USDC", "BTC", "ETH", "BNB"}
+
+
+def _should_fetch_live_quote(curr_date: str) -> bool:
+    try:
+        requested = pd.to_datetime(curr_date).normalize()
+    except Exception:
+        return False
+    cutoff = pd.Timestamp.today().normalize() - pd.Timedelta(days=2)
+    return bool(requested >= cutoff)
+
+
+def _cache_key(symbol: str) -> str:
+    return normalize_symbol(str(symbol or "")).upper()
+
+
+def _fetch_live_quote(symbol: str, curr_date: str) -> dict:
+    """Fetch a best-effort latest public quote for near-current analyses.
+
+    Historical analysis dates deliberately skip this network path so old
+    backtests remain deterministic and never accidentally use future quotes.
+    """
+    if not _should_fetch_live_quote(curr_date):
+        raise NoMarketDataError(symbol, normalize_symbol(symbol), "live quote skipped for historical analysis date")
+
+    cache_key = _cache_key(symbol)
+    now = pd.Timestamp.now().timestamp()
+    cached = _LIVE_QUOTE_CACHE.get(cache_key)
+    if cached and now - cached[0] <= _LIVE_QUOTE_CACHE_TTL_SECONDS:
+        return cached[1]
+
+    canonical = normalize_symbol(symbol).upper()
+    errors: list[str] = []
+    attempts = []
+    if is_a_share_symbol(canonical):
+        attempts = [("a_share", get_a_share_realtime_quote)]
+    elif canonical.endswith(".HK"):
+        attempts = [("tencent_hk", fetch_tencent_hk_quote), ("sina_hk", fetch_sina_hk_quote)]
+    elif _is_crypto_symbol(canonical):
+        attempts = [("okx", fetch_okx_ticker), ("binance_public", fetch_binance_quote)]
+    else:
+        attempts = [
+            ("tencent_us", fetch_tencent_us_quote),
+            ("sina_us", fetch_sina_us_quote),
+            ("nasdaq", fetch_nasdaq_quote),
+        ]
+
+    for source, fetcher in attempts:
+        cooldown = _live_quote_cooldown(cache_key, source)
+        if cooldown is not None:
+            remaining, reason = cooldown
+            errors.append(
+                f"{source}: skipped due to live quote cooldown ({remaining}s): {reason}"
+            )
+            continue
+        try:
+            quote = fetcher(canonical)
+            quote = dict(quote)
+            quote["snapshot_source_attempts"] = " -> ".join(name for name, _ in attempts)
+            if errors:
+                existing_warnings = list(quote.get("warnings") or [])
+                quote["warnings"] = existing_warnings + errors
+            _LIVE_QUOTE_CACHE[cache_key] = (now, quote)
+            return quote
+        except Exception as exc:  # noqa: BLE001 - best-effort quote path
+            _mark_live_quote_cooldown(cache_key, source, exc)
+            errors.append(f"{source}: {exc}")
+    raise NoMarketDataError(symbol, canonical, "; ".join(errors) or "no live quote")
+
+
+def fetch_latest_public_quote(symbol: str, curr_date: str) -> dict:
+    """Public wrapper for the cached free quote chain used by screeners.
+
+    Returns a dict with at least ``source`` and ``price`` when a near-current
+    public quote is available. Historical dates raise ``NoMarketDataError`` so
+    callers keep backtests deterministic and do not accidentally use future
+    prices.
+    """
+    return _fetch_live_quote(symbol, curr_date)
+
+
+def _render_live_quote(symbol: str, curr_date: str) -> list[str]:
+    lines = [
+        "",
+        "### Latest public quote snapshot",
+        "",
+        "| Field | Value |",
+        "|---|---:|",
+    ]
+    try:
+        quote = _fetch_live_quote(symbol, curr_date)
+    except Exception as exc:  # noqa: BLE001 - missing live quote is reported, not fatal
+        return lines + [
+            f"| Status | Unavailable: {_fmt(exc)} |",
+            "| Note | Historical OHLCV and indicators above remain the verified source. |",
+        ]
+
+    rows = (
+        ("Source", quote.get("source")),
+        ("Symbol", quote.get("symbol")),
+        ("Price", quote.get("price")),
+        ("Open / 24h open", quote.get("open")),
+        ("High / 24h high", quote.get("high")),
+        ("Low / 24h low", quote.get("low")),
+        ("Previous close", quote.get("previous_close")),
+        ("Volume", quote.get("volume")),
+        ("Amount", quote.get("amount")),
+        ("Currency", quote.get("currency")),
+        ("Quote time", quote.get("quote_time")),
+        ("Retrieved at", quote.get("retrieved_at")),
+        ("Delay/source note", quote.get("delay_note") or quote.get("time_note")),
+        ("Fallback attempts", quote.get("snapshot_source_attempts") or quote.get("fallback_chain")),
+    )
+    for label, value in rows:
+        if value is not None and value != "":
+            lines.append(f"| {label} | {_fmt(value)} |")
+    warnings = quote.get("warnings")
+    if warnings:
+        lines.append(f"| Warnings | {'; '.join(str(item) for item in warnings)} |")
+    lines.append("| Data policy | Free public quote, no API key; may be delayed. |")
+    return lines
 
 
 def build_verified_market_snapshot(
@@ -110,6 +312,8 @@ def build_verified_market_snapshot(
               "| Date | Close |", "|---|---:|"]
     for _, row in recent.iterrows():
         lines.append(f"| {_fmt(row['Date'])} | {_fmt(row.get('Close'))} |")
+
+    lines += _render_live_quote(symbol, curr_date)
 
     lines += [
         "",

@@ -1,7 +1,7 @@
 """Symbol normalization and market-data error types for vendor calls.
 
 Yahoo Finance (the default vendor) uses specific ticker conventions that
-differ from the broker / TradingView / MT5 style symbols users often type:
+differ from the broker / charting-platform / MT5 style symbols users often type:
 
     user types        Yahoo wants       why
     ---------------   ---------------   -----------------------------------
@@ -87,6 +87,45 @@ _ALIASES = {
 
 # Yahoo symbols may contain letters, digits, and these structural characters.
 _YAHOO_SAFE = re.compile(r"^[A-Za-z0-9._\-\^=]+$")
+_A_SHARE_RE = re.compile(r"^\d{6}(?:\.(SS|SZ|BJ|SH))?$", re.IGNORECASE)
+
+
+def is_a_share_symbol(symbol: str) -> bool:
+    """True for Shanghai/Shenzhen/Beijing A-share style symbols.
+
+    Accepts bare six-digit codes as well as Yahoo-style ``.SS``/``.SZ``/``.BJ``
+    suffixes and common ``.SH`` input aliases.
+    """
+    if not isinstance(symbol, str):
+        return False
+    return _A_SHARE_RE.fullmatch(symbol.strip()) is not None
+
+
+def normalize_a_share_symbol(symbol: str) -> str:
+    """Normalize A-share symbols to Yahoo-style exchange suffixes.
+
+    Shanghai: 600/601/603/605/688/900 -> ``.SS``
+    Shenzhen: 000/001/002/003/200/300/301 -> ``.SZ``
+    Beijing: 4/8-prefix six-digit symbols -> ``.BJ``
+    """
+    if not isinstance(symbol, str) or not symbol.strip():
+        return symbol
+
+    raw = symbol.strip().upper()
+    if raw.endswith(".SH"):
+        return raw[:-3] + ".SS"
+    if raw.endswith((".SS", ".SZ", ".BJ")):
+        return raw
+    if not re.fullmatch(r"\d{6}", raw):
+        return raw
+
+    if raw.startswith(("600", "601", "603", "605", "688", "900")):
+        return f"{raw}.SS"
+    if raw.startswith(("000", "001", "002", "003", "200", "300", "301")):
+        return f"{raw}.SZ"
+    if raw.startswith(("4", "8")):
+        return f"{raw}.BJ"
+    return raw
 
 
 def normalize_symbol(raw: str) -> str:
@@ -112,6 +151,8 @@ def normalize_symbol(raw: str) -> str:
 
     if s in _ALIASES:
         canonical = _ALIASES[s]
+    elif is_a_share_symbol(s):
+        canonical = normalize_a_share_symbol(s)
     elif len(s) == 6 and s[:3] in _CRYPTO_BASES and s[3:] == "USD":
         canonical = f"{s[:3]}-USD"
     elif s[:-3] in _CRYPTO_BASES and s.endswith("USD") and "-" not in s:

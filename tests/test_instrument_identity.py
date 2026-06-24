@@ -56,6 +56,13 @@ class ResolveInstrumentIdentityTests(unittest.TestCase):
         ):
             self.assertEqual(resolve_instrument_identity("TOTDY"), {})
 
+    def test_a_share_identity_is_network_free(self):
+        with patch("tradingagents.agents.utils.agent_utils.yf.Ticker") as mock:
+            identity = resolve_instrument_identity("600519.SS")
+        mock.assert_not_called()
+        self.assertEqual(identity["exchange"], "Shanghai Stock Exchange")
+        self.assertEqual(identity["quote_type"], "China A-share equity")
+
     def test_result_is_cached(self):
         with patch("tradingagents.agents.utils.agent_utils.yf.Ticker") as mock:
             mock.return_value.info = {"longName": "TOTO LTD."}
@@ -94,6 +101,13 @@ class BuildInstrumentContextTests(unittest.TestCase):
         )
         self.assertIn("Name: Bitcoin USD", context)
         self.assertIn("crypto asset rather than a company", context)
+
+    def test_a_share_context_preserves_market_rules(self):
+        context = build_instrument_context("600519", "a_share")
+        self.assertIn("600519.SS", context)
+        self.assertIn("China A-share equity", context)
+        self.assertIn("A-share free data fallback chain", context)
+        self.assertIn("T+1 settlement", context)
 
 
 @pytest.mark.unit

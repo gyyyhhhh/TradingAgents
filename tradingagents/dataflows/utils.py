@@ -1,11 +1,25 @@
 import os
 import re
 import json
+import logging
 import pandas as pd
 from datetime import date, timedelta, datetime
+from pathlib import Path
+import threading
 from typing import Annotated
+from uuid import uuid4
 
 SavePathType = Annotated[str, "File path to save data. If None, data is not saved."]
+
+logger = logging.getLogger(__name__)
+_WRITABLE_DIRECTORY_CACHE: set[str] = set()
+_WRITABLE_DIRECTORY_LOCK = threading.Lock()
+
+
+def _clear_writable_directory_cache() -> None:
+    """Test helper: clear cached writable-directory probes."""
+    with _WRITABLE_DIRECTORY_LOCK:
+        _WRITABLE_DIRECTORY_CACHE.clear()
 
 # Tickers can contain letters, digits, dot, dash, underscore, caret
 # (index symbols like ^GSPC), equals (futures like GC=F), and plus
@@ -41,6 +55,75 @@ def safe_ticker_component(value: str, *, max_len: int = 32) -> str:
     if set(value) == {"."}:
         raise ValueError(f"ticker cannot consist solely of dots: {value!r}")
     return value
+
+
+def project_local_state_dir(name: str) -> Path:
+    """Return a writable-by-project fallback directory under local_state."""
+    return Path(__file__).resolve().parents[2] / "local_state" / name
+
+
+def ensure_writable_directory(path: str | os.PathLike, fallback: str | os.PathLike | None = None) -> str:
+    """Create ``path`` and verify it can accept cache files.
+
+    Windows sometimes leaves user-level cache folders in a bad state after
+    interrupted runs or elevated launches. Falling back keeps data collection
+    running instead of failing before the next free vendor can be tried.
+    """
+
+    def cleanup_stale_probes(directory: Path) -> None:
+        now = datetime.now().timestamp()
+        for probe in directory.glob(".write-test-*"):
+            try:
+                if now - probe.stat().st_mtime > 60:
+                    probe.unlink()
+            except OSError:
+                logger.debug("Could not remove stale write-test probe %s", probe, exc_info=True)
+
+    def prepare(candidate: str | os.PathLike) -> Path:
+        directory = Path(candidate).expanduser()
+        directory.mkdir(parents=True, exist_ok=True)
+        if not directory.is_dir():
+            raise NotADirectoryError(str(directory))
+        resolved = str(directory.resolve())
+        with _WRITABLE_DIRECTORY_LOCK:
+            if resolved in _WRITABLE_DIRECTORY_CACHE:
+                return directory
+            cleanup_stale_probes(directory)
+            probe = directory / f".write-test-{uuid4().hex}"
+            try:
+                with probe.open("xb") as handle:
+                    handle.write(b"ok")
+            finally:
+                try:
+                    probe.unlink(missing_ok=True)
+                except OSError:
+                    logger.debug("Could not remove write-test probe %s", probe, exc_info=True)
+            _WRITABLE_DIRECTORY_CACHE.add(resolved)
+        return directory
+
+    try:
+        return str(prepare(path))
+    except Exception:
+        if fallback is None:
+            raise
+        return str(prepare(fallback))
+
+
+def public_data_timeout(default: float = 12.0) -> float:
+    """Timeout for free public data sources.
+
+    Public endpoints have no SLA; failing fast and falling back is usually
+    more reliable than waiting 30+ seconds on a single slow source.
+    """
+    raw = os.environ.get("TRADINGAGENTS_PUBLIC_DATA_TIMEOUT", "")
+    if not raw:
+        raw = os.environ.get("TRADINGAGENTS_PUBLIC_DATA_TIMEOUT_SECONDS", "")
+    if not raw:
+        return default
+    try:
+        return max(1.0, float(raw))
+    except ValueError:
+        return default
 
 
 def save_output(data: pd.DataFrame, tag: str, save_path: SavePathType = None) -> None:
