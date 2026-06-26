@@ -1,5 +1,44 @@
 # CHANGELOG_LOCAL
 
+## 2026-06-26 - Portfolio Risk 稳定基线验收完成
+
+Stable baseline: `recommender-afml-schema-v1`
+
+本轮目标：
+- 将 Active Portfolio Management、Hierarchical Risk Parity、Black-Litterman、Systematic Trading 的组合风控思想落到 Portfolio Risk 层。
+- 保持原交易团队判断链路不降级，仅增强组合仓位、风险预算、相关性、风险贡献和验证审计。
+
+已完成：
+- `portfolio_risk.py` 已接入 APM 主动风险预算、HRP proxy 权重、Black-Litterman lite 融合权重、Systematic Trading 风控压缩、风险贡献拆解。
+- `position_sizer.py` 已把波动、回撤、20/60 日收益、动量、相对强度、质量、成长、估值、因子、资金流、板块评分传入组合层。
+- 推荐报告和 `portfolio_risk.json` 已输出 APM / HRP / Black-Litterman / Systematic Trading / risk contribution 明细。
+- `run_schema_mode_matrix.py` 新增“仅超时模式重试一次”机制，避免中转站偶发慢响应误杀整组验收。
+- `run_regression_suite.ps1` 严格拦截未修复结构化失败、超时、fallback、动作漂移；允许少量已成功修复的缺字段事件并显式计数。
+
+最终验收命令：
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/run_regression_suite.ps1 -TradeDate 2026-06-18 -ModeTimeoutSeconds 900
+```
+
+最终验收结果：
+- targeted pytest: `80 passed`
+- full pytest: `453 passed, 1 skipped, 84 subtests passed`
+- LLM health preflight: `ok=true`, model `gpt-5.4-mini`, base URL `https://ai.yxkl.cloud/v1`
+- real API compact/full matrix: `6/6` mode runs ok
+- report completion rate: `1.0`
+- timeout events: `0`
+- structured failures: `0`
+- structured missing field failures: `0`
+- structured repair failures: `0`
+- fallback used: `0`
+- action drift rate: `0.0`
+- final audit: `complete=true`, `blocking_evidence=[]`
+
+验收输出：
+- `reports/regression_suite_20260626_001215/regression_summary.json`
+- `reports/regression_suite_20260626_001215/validation_goal/validation_goal_audit.json`
+- `reports/regression_suite_20260626_001215/validation_goal/schema_mode_matrix/matrix_summary.json`
+
 ## 当前稳定版本摘要
 
 Stable baseline: `recommender-afml-schema-v1`
@@ -24,6 +63,48 @@ powershell -ExecutionPolicy Bypass -File scripts/run_validation_goal.ps1 -TradeD
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/run_regression_suite.ps1 -TradeDate 2026-06-18 -ModeTimeoutSeconds 240
 ```
+
+## 2026-06-24 - APM/HRP/Black-Litterman/Systematic Trading 组合风控增强
+
+### 已实现
+- `tradingagents/recommender/portfolio_risk.py`
+  - 新增 Active Portfolio Management 风格主动风险预算：用 IC 代理、独立决策广度、约束传导系数估算预期信息比率，并只作为组合风险预算折扣，不把模型信号当作确定收益。
+  - 新增 HRP proxy：按行业/主题近似聚类，簇间按逆组合方差分配，簇内按逆波动分配，降低同一行业和同向资产集中。
+  - 新增 Black-Litterman lite：用 HRP 权重作为先验，把团队评分、因子、资金流和动量观点温和融合为目标权重。
+  - 新增 Systematic Trading 风控：波动目标、单票上限、深回撤压缩、高波动压缩；模型只压缩超预算仓位，不为了理论目标盲目加仓。
+  - `portfolio_risk.json` 新增 `apm`、`hrp`、`black_litterman`、`systematic_trading`、`risk_contributions`、`methodology`。
+- `tradingagents/recommender/position_sizer.py`
+  - 推荐结果的 `candidate_context` 新增回撤、20/60 日收益、动量、相对强度、质量、成长、估值、因子和板块分数，供组合层建模使用。
+- `tradingagents/recommender/recommendation_pipeline.py`
+  - 报告新增 APM 主动管理、HRP 目标权重、Black-Litterman 融合权重、系统交易波动目标和单票风险贡献说明。
+- `tests/test_portfolio_risk.py`
+  - 覆盖 APM/HRP/Black-Litterman/Systematic Trading 字段输出。
+  - 覆盖高波动/深回撤单票被系统交易层压缩。
+- `tests/test_recommendation_report_portfolio_risk.py`
+  - 覆盖 Markdown 报告展示 APM、HRP、Black-Litterman 和风险贡献。
+- `docs/portfolio_risk_models.md`
+  - 新增组合风控模型说明，记录 APM、HRP、Black-Litterman lite 和 Systematic Trading controls 的输入、输出和边界。
+- `scripts/check_llm_health.py`
+  - 新增真实 API 回归前的最小 LLM 健康预检，60 秒内若网关无响应则快速失败并输出 JSON 诊断，避免 6 个 mode 全部白等超时。
+- `scripts/run_validation_goal.ps1` / `scripts/run_regression_suite.ps1`
+  - 默认 `ModeTimeoutSeconds` 调整为 `420`，不降低分析深度，仅给完整团队链路更多真实 API 响应时间。
+  - live matrix 前新增 `llm health preflight` 阶段；预检失败时跳过 live matrix 并保留 `llm_health.log`。
+- `tests/test_validation_goal_script_static.py`
+  - 覆盖验证脚本必须包含 `check_llm_health.py` 和 `llm_health.log`。
+
+### 设计原则
+- 本轮不改原 TradingAgents 单票团队主链路，只增强组合经理/风险主管层。
+- 组合模型默认保守：用于压缩和约束，不自动放大仓位。
+- APM 参考《Active Portfolio Management》的信息比率、信息系数、广度和约束传导思想；HRP、Black-Litterman、Systematic Trading 作为组合层风险预算和权重约束，不替代团队研究结论。
+
+### 当前验证状态
+- 单元/集成测试：`449 passed, 1 skipped, 84 subtests passed`。
+- targeted pytest：`77 passed`。
+- 真实 API 回归在 `2026-06-24` 晚间两次失败：
+  - `240s` 矩阵：`6/6` mode timeout，`timeout_events=6`。
+  - `420s` 矩阵：`6/6` mode timeout，`timeout_events=6`，且 `total_tokens=0`。
+  - 最小 LLM 健康预检：`60s` 内未返回，输出 `LLM health check timed out before the gateway returned a minimal response`。
+- 结论：组合风控模型和审计要求已完成；真实 API 小样本验收当前被模型中转接口无响应阻塞，待接口恢复后重跑 `scripts/run_regression_suite.ps1`。
 
 ## 2026-06-24 - 验证目标完成与真实 API 稳定性修复
 

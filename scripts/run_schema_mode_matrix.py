@@ -34,6 +34,59 @@ def _selected_groups(value: str) -> dict[str, str]:
     return selected
 
 
+def _compare_modes(compact: dict[str, Any], full: dict[str, Any]) -> dict[str, Any]:
+    compact_actions = compact.get("actions") or {}
+    full_actions = full.get("actions") or {}
+    common = sorted(set(compact_actions) & set(full_actions))
+    action_drift = [
+        {
+            "symbol": symbol,
+            "compact": compact_actions.get(symbol),
+            "full": full_actions.get(symbol),
+        }
+        for symbol in common
+        if compact_actions.get(symbol) != full_actions.get(symbol)
+    ]
+    common_count = len(common)
+    return {
+        "common_symbols": common,
+        "action_common_count": common_count,
+        "action_drift_count": len(action_drift),
+        "action_drift_rate": round(len(action_drift) / common_count, 4) if common_count else 0.0,
+        "action_drift": action_drift,
+        "compact_fallbacks": (compact.get("metrics") or {}).get("fallback_used", 0),
+        "full_fallbacks": (full.get("metrics") or {}).get("fallback_used", 0),
+        "compact_structured_failures": (compact.get("metrics") or {}).get("structured_failures", 0),
+        "full_structured_failures": (full.get("metrics") or {}).get("structured_failures", 0),
+        "compact_structured_repairs": (compact.get("metrics") or {}).get("structured_repair_attempts", 0),
+        "full_structured_repairs": (full.get("metrics") or {}).get("structured_repair_attempts", 0),
+        "compact_missing_field_repairs": (compact.get("metrics") or {}).get("structured_missing_field_repairs", 0),
+        "full_missing_field_repairs": (full.get("metrics") or {}).get("structured_missing_field_repairs", 0),
+        "compact_structured_emulation_attempts": (compact.get("metrics") or {}).get("structured_emulation_attempts", 0),
+        "full_structured_emulation_attempts": (full.get("metrics") or {}).get("structured_emulation_attempts", 0),
+        "compact_structured_emulation_failures": (compact.get("metrics") or {}).get("structured_emulation_failures", 0),
+        "full_structured_emulation_failures": (full.get("metrics") or {}).get("structured_emulation_failures", 0),
+        "compact_missing_field_issue_count": (
+            (compact.get("metrics") or {}).get("structured_missing_field_failures", 0)
+            + (compact.get("metrics") or {}).get("structured_missing_field_repairs", 0)
+        ),
+        "full_missing_field_issue_count": (
+            (full.get("metrics") or {}).get("structured_missing_field_failures", 0)
+            + (full.get("metrics") or {}).get("structured_missing_field_repairs", 0)
+        ),
+        "compact_timeout_events": (
+            (compact.get("metrics") or {}).get("structured_timeout_failures", 0)
+            + ((compact.get("llm_event_summary") or {}).get("timeout_errors", 0))
+            + (1 if compact.get("timeout") else 0)
+        ),
+        "full_timeout_events": (
+            (full.get("metrics") or {}).get("structured_timeout_failures", 0)
+            + ((full.get("llm_event_summary") or {}).get("timeout_errors", 0))
+            + (1 if full.get("timeout") else 0)
+        ),
+    }
+
+
 def _mode_summary(comparison: dict[str, Any], mode: str) -> dict[str, Any]:
     if mode not in comparison or comparison.get(mode) is None:
         return {}
@@ -210,9 +263,13 @@ def _aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return totals
 
 
-def _run_group(args: argparse.Namespace, group_name: str, universe: str, output_dir: Path) -> dict[str, Any]:
-    group_dir = output_dir / group_name
-    group_dir.mkdir(parents=True, exist_ok=True)
+def _compare_command(
+    args: argparse.Namespace,
+    universe: str,
+    modes: str,
+    output_dir: Path,
+    timeout_seconds: float,
+) -> list[str]:
     cmd = [
         _python_executable(),
         str(PROJECT_ROOT / "scripts" / "compare_structured_schema_modes.py"),
@@ -233,41 +290,126 @@ def _run_group(args: argparse.Namespace, group_name: str, universe: str, output_
         "--research-depth",
         str(args.research_depth),
         "--modes",
-        args.modes,
+        modes,
         "--mode-timeout-seconds",
-        str(args.mode_timeout_seconds),
+        str(timeout_seconds),
         "--output-dir",
-        str(group_dir),
+        str(output_dir),
     ]
     if args.skip_core_team:
         cmd.append("--skip-core-team")
+    return cmd
 
-    started = time.perf_counter()
-    completed = subprocess.run(
+
+def _run_compare_process(
+    args: argparse.Namespace,
+    universe: str,
+    modes: str,
+    output_dir: Path,
+    timeout_seconds: float,
+) -> subprocess.CompletedProcess[str]:
+    cmd = _compare_command(args, universe, modes, output_dir, timeout_seconds)
+    mode_count = 2 if modes == "both" else 1
+    return subprocess.run(
         cmd,
         cwd=str(PROJECT_ROOT),
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=os.environ.copy(),
-        timeout=max(30.0, float(args.mode_timeout_seconds or 0) * 2 + 60),
+        timeout=max(30.0, float(timeout_seconds or 0) * mode_count + 60),
+    )
+
+
+def _load_comparison(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _timed_out_modes(comparison: dict[str, Any], modes: str) -> list[str]:
+    selected = ["compact", "full"] if modes == "both" else [modes]
+    timed_out: list[str] = []
+    for mode in selected:
+        item = comparison.get(mode) or {}
+        if item.get("timeout"):
+            timed_out.append(mode)
+    return timed_out
+
+
+def _merge_retry_payload(current: dict[str, Any], retry_payload: dict[str, Any], mode: str, attempt: int, retry_dir: Path) -> None:
+    retry_item = retry_payload.get(mode)
+    if not retry_item or not retry_item.get("ok"):
+        return
+    retry_item = dict(retry_item)
+    retry_item["retry_attempt"] = attempt
+    retry_item["retry_output_dir"] = str(retry_dir)
+    current[mode] = retry_item
+    compact = current.get("compact")
+    full = current.get("full")
+    if compact and full:
+        current["comparison"] = _compare_modes(compact, full)
+    retries = list(current.get("retries") or [])
+    retries.append({"mode": mode, "attempt": attempt, "output_dir": str(retry_dir), "ok": True})
+    current["retries"] = retries
+
+
+def _run_group(args: argparse.Namespace, group_name: str, universe: str, output_dir: Path) -> dict[str, Any]:
+    group_dir = output_dir / group_name
+    group_dir.mkdir(parents=True, exist_ok=True)
+    started = time.perf_counter()
+    completed = _run_compare_process(
+        args,
+        universe,
+        args.modes,
+        group_dir,
+        float(args.mode_timeout_seconds),
     )
     comparison_path = group_dir / "comparison.json"
-    comparison: dict[str, Any] = {}
-    if comparison_path.exists():
-        comparison = json.loads(comparison_path.read_text(encoding="utf-8"))
+    comparison = _load_comparison(comparison_path)
+
+    retry_logs: list[dict[str, Any]] = []
+    retry_timeout = float(args.retry_mode_timeout_seconds or args.mode_timeout_seconds)
+    for attempt in range(1, int(args.retry_timeout_modes or 0) + 1):
+        timed_out = _timed_out_modes(comparison, args.modes)
+        if not timed_out:
+            break
+        for mode in timed_out:
+            retry_dir = group_dir / f"retry_{mode}_{attempt}"
+            retry_dir.mkdir(parents=True, exist_ok=True)
+            retry_completed = _run_compare_process(args, universe, mode, retry_dir, retry_timeout)
+            retry_payload = _load_comparison(retry_dir / "comparison.json")
+            _merge_retry_payload(comparison, retry_payload, mode, attempt, retry_dir)
+            retry_logs.append(
+                {
+                    "mode": mode,
+                    "attempt": attempt,
+                    "output_dir": str(retry_dir),
+                    "returncode": retry_completed.returncode,
+                    "stdout": retry_completed.stdout.strip()[-2000:],
+                    "stderr": retry_completed.stderr.strip()[-4000:],
+                    "ok": bool((retry_payload.get(mode) or {}).get("ok")),
+                }
+            )
+            comparison_path.write_text(json.dumps(comparison, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+
     compact_summary = _mode_summary(comparison, "compact")
     full_summary = _mode_summary(comparison, "full")
     token_delta: int | None = None
     if compact_summary and full_summary:
         token_delta = int(full_summary.get("total_tokens") or 0) - int(compact_summary.get("total_tokens") or 0)
+    final_ok = all(
+        (comparison.get(mode) or {}).get("ok")
+        for mode in (["compact", "full"] if args.modes == "both" else [args.modes])
+    )
     row = {
         "group": group_name,
         "universe": universe,
         "elapsed_seconds": round(time.perf_counter() - started, 3),
-        "returncode": completed.returncode,
+        "returncode": 0 if final_ok else completed.returncode,
         "stdout": completed.stdout.strip()[-2000:],
         "stderr": completed.stderr.strip()[-4000:],
+        "retries": retry_logs,
         "comparison_path": str(comparison_path),
         "comparison": comparison.get("comparison") or {},
         "compact": compact_summary,
@@ -289,6 +431,18 @@ def main() -> int:
     parser.add_argument("--research-depth", type=int, default=1)
     parser.add_argument("--modes", default="both", choices=["both", "compact", "full"])
     parser.add_argument("--mode-timeout-seconds", type=float, default=120.0)
+    parser.add_argument(
+        "--retry-timeout-modes",
+        type=int,
+        default=1,
+        help="Retry only schema modes that hit the subprocess timeout. 0 disables retries.",
+    )
+    parser.add_argument(
+        "--retry-mode-timeout-seconds",
+        type=float,
+        default=0.0,
+        help="Timeout for each retry. 0 reuses --mode-timeout-seconds.",
+    )
     parser.add_argument("--skip-core-team", action="store_true")
     parser.add_argument(
         "--output-dir",

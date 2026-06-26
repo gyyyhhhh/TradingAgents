@@ -36,6 +36,30 @@ def _pct(value: str) -> float:
     return float(value.rstrip("%")) / 100.0
 
 
+def _with_metrics(
+    recommendation: Recommendation,
+    *,
+    volatility: float,
+    ret_20d: float = 0.04,
+    ret_60d: float = 0.08,
+    max_drawdown: float = -0.12,
+    factor_score: float = 72,
+    capital_flow_score: float = 68,
+) -> Recommendation:
+    context = recommendation.decision_adjustments.setdefault("candidate_context", {})
+    context.update(
+        {
+            "volatility": volatility,
+            "ret_20d": ret_20d,
+            "ret_60d": ret_60d,
+            "max_drawdown": max_drawdown,
+            "factor_score": factor_score,
+            "capital_flow_score": capital_flow_score,
+        }
+    )
+    return recommendation
+
+
 def test_portfolio_risk_scales_total_position_to_budget():
     recommendations = [_rec("AAA"), _rec("BBB"), _rec("CCC")]
 
@@ -112,3 +136,76 @@ def test_portfolio_risk_caps_unknown_sector_concentration():
 
     assert summary["sector_exposure_after_caps"]["unknown"] <= summary["sector_cap"] + 0.001
     assert set(summary["sector_scaled_symbols"]) == {"AAA", "BBB"}
+
+
+def test_portfolio_risk_exports_apm_hrp_bl_and_systematic_controls():
+    recommendations = [
+        _with_metrics(_rec("AAA", position="8.0%", sector="Tech"), volatility=0.24),
+        _with_metrics(_rec("BBB", position="7.0%", sector="Healthcare"), volatility=0.18, ret_20d=0.02),
+        _with_metrics(_rec("CCC", position="6.0%", sector="Industrials"), volatility=0.32, ret_60d=0.03),
+    ]
+
+    summary = apply_portfolio_risk_controls(
+        recommendations,
+        risk_level="balanced",
+        market_regime="risk_on",
+        backtest_report={
+            "valid": True,
+            "score": 72,
+            "pbo_proxy": 0.18,
+            "deflated_sharpe_proxy": 0.45,
+            "walk_forward_stability": 0.82,
+            "sample_size": 8,
+            "effective_trials": 12,
+            "sample_quality": "ok",
+        },
+    )
+
+    assert summary["apm"]["framework"] == "Active Portfolio Management"
+    assert summary["apm"]["expected_information_ratio"] > 0
+    assert summary["hrp"]["enabled"]
+    assert summary["hrp"]["target_weights"]
+    assert summary["black_litterman"]["enabled"]
+    assert summary["black_litterman"]["target_weights"]
+    assert summary["systematic_trading"]["framework"] == "Systematic Trading risk controls"
+    assert summary["risk_contributions"]
+    assert "Active Portfolio Management" in " ".join(summary["methodology"])
+    for item in recommendations:
+        control = item.decision_adjustments["portfolio_risk_control"]
+        assert "apm_active_return_view" in control
+        assert "hrp_target_weight" in control
+        assert "black_litterman_target_weight" in control
+        assert "systematic_cap" in control
+        assert "risk_contribution" in control
+
+
+def test_systematic_layer_compresses_high_volatility_single_name_risk():
+    recommendations = [
+        _with_metrics(
+            _rec("HOT", position="14.0%", sector="Tech"),
+            volatility=0.70,
+            max_drawdown=-0.35,
+            ret_20d=0.12,
+            ret_60d=0.18,
+        ),
+        _with_metrics(_rec("BAL", position="5.0%", sector="Healthcare"), volatility=0.18),
+    ]
+
+    summary = apply_portfolio_risk_controls(
+        recommendations,
+        risk_level="balanced",
+        market_regime="risk_on",
+        backtest_report={
+            "valid": True,
+            "pbo_proxy": 0.10,
+            "deflated_sharpe_proxy": 0.60,
+            "walk_forward_stability": 0.85,
+            "sample_size": 10,
+            "effective_trials": 14,
+            "sample_quality": "ok",
+        },
+    )
+
+    hot_control = recommendations[0].decision_adjustments["portfolio_risk_control"]
+    assert _pct(recommendations[0].position) <= hot_control["systematic_cap"] + 0.001
+    assert "HOT" in summary["model_scaled_symbols"]

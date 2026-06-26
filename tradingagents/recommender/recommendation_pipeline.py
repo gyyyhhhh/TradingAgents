@@ -398,10 +398,45 @@ def render_recommendation_markdown(result: dict[str, Any]) -> str:
             f"调整后总仓位：{float(portfolio.get('total_position_after') or 0):.1%}，"
             f"现金比例：{float(portfolio.get('cash_position') or 0):.1%}"
         )
+        methodology = portfolio.get("methodology") or []
+        if methodology:
+            lines.append("- 方法栈：" + "；".join(str(item) for item in methodology))
+        apm = portfolio.get("apm") or {}
+        if apm:
+            lines.append(
+                f"- APM主动管理：IC代理 {float(apm.get('ic_proxy') or 0):.3f}，"
+                f"广度 {float(apm.get('breadth_proxy') or 0):.2f}，"
+                f"传导系数 {float(apm.get('transfer_coefficient') or 0):.2f}，"
+                f"预期信息比率 {float(apm.get('expected_information_ratio') or 0):.3f}，"
+                f"主动风险预算 {float(apm.get('active_risk_budget') or 0):.1%}"
+            )
+        systematic = portfolio.get("systematic_trading") or {}
+        if systematic:
+            lines.append(
+                f"- 系统交易风控：波动目标 {float(systematic.get('volatility_target') or 0):.1%}，"
+                f"估计组合波动 {float(systematic.get('estimated_portfolio_volatility_after_targeting') or 0):.1%}，"
+                f"单票上限 {float(systematic.get('max_single_position') or 0):.1%}"
+            )
         sector_after = portfolio.get("sector_exposure_after_caps") or {}
         if sector_after:
             exposure_text = "，".join(f"{sector}: {float(value or 0):.1%}" for sector, value in sector_after.items())
             lines.append(f"- 行业暴露：{exposure_text}")
+        risk_contrib = portfolio.get("risk_contributions") or {}
+        if risk_contrib:
+            contribution_text = "，".join(f"{symbol}: {float(value or 0):.1%}" for symbol, value in risk_contrib.items())
+            lines.append(f"- 风险贡献：{contribution_text}")
+        hrp = portfolio.get("hrp") or {}
+        if hrp.get("target_weights"):
+            target_text = "，".join(
+                f"{symbol}: {float(value or 0):.1%}" for symbol, value in (hrp.get("target_weights") or {}).items()
+            )
+            lines.append(f"- HRP目标权重：{target_text}")
+        bl = portfolio.get("black_litterman") or {}
+        if bl.get("target_weights"):
+            target_text = "，".join(
+                f"{symbol}: {float(value or 0):.1%}" for symbol, value in (bl.get("target_weights") or {}).items()
+            )
+            lines.append(f"- Black-Litterman融合权重：{target_text}")
         afml_gate = portfolio.get("afml_gate") or {}
         if afml_gate.get("active"):
             lines.append(f"- AFML组合硬闸门：{afml_gate.get('summary')}")

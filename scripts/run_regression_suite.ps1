@@ -1,7 +1,7 @@
 param(
     [string]$Python = "",
     [string]$TradeDate = "2026-06-18",
-    [int]$ModeTimeoutSeconds = 240,
+    [int]$ModeTimeoutSeconds = 600,
     [switch]$SkipLiveApi,
     [string]$OutputDir = "",
     [string]$StableBaseline = "recommender-afml-schema-v1",
@@ -9,7 +9,9 @@ param(
     [double]$MaxFallbackRate = 0.0,
     [int]$MaxTimeoutEvents = 0,
     [int]$MaxStructuredFailures = 0,
-    [int]$MaxMissingFieldIssues = 0,
+    [int]$MaxMissingFieldFailures = 0,
+    [int]$MaxMissingFieldIssues = 3,
+    [int]$MaxStructuredRepairFailures = 0,
     [int64]$MaxTotalTokens = 0
 )
 
@@ -75,6 +77,7 @@ $Checks = New-Object System.Collections.Generic.List[object]
 $Matrix = $null
 $Totals = $null
 $Audit = $null
+$ValidationSummary = $null
 
 if (Test-Path $MatrixSummaryPath) {
     $Matrix = Get-Content -LiteralPath $MatrixSummaryPath -Raw | ConvertFrom-Json
@@ -83,8 +86,12 @@ if (Test-Path $MatrixSummaryPath) {
 if (Test-Path $AuditJsonPath) {
     $Audit = Get-Content -LiteralPath $AuditJsonPath -Raw | ConvertFrom-Json
 }
+if (Test-Path $ValidationSummaryPath) {
+    $ValidationSummary = Get-Content -LiteralPath $ValidationSummaryPath -Raw | ConvertFrom-Json
+}
 
 $Checks.Add((New-Check "validation_exit" ($ValidationExit -eq 0) "0" $ValidationExit))
+$Checks.Add((New-Check "llm_health_exit" ([bool]$SkipLiveApi -or ($null -ne $ValidationSummary -and [int]$ValidationSummary.llm_health_exit -eq 0)) "0 before live matrix" $(if ($SkipLiveApi) { "skipped" } elseif ($null -eq $ValidationSummary) { "missing" } else { $ValidationSummary.llm_health_exit })))
 $Checks.Add((New-Check "audit_complete" ($null -ne $Audit -and [bool]$Audit.complete) "true" $(if ($null -eq $Audit) { "missing" } else { $Audit.complete })))
 
 if ($null -eq $Totals) {
@@ -95,6 +102,8 @@ if ($null -eq $Totals) {
     $Checks.Add((New-Check "report_completion_rate" ([double]$Totals.report_completion_rate -eq 1.0) "1.0" $Totals.report_completion_rate))
     $Checks.Add((New-Check "timeout_events" ([int]$Totals.timeout_events -le $MaxTimeoutEvents) "<= $MaxTimeoutEvents" $Totals.timeout_events))
     $Checks.Add((New-Check "structured_failures" ([int]$Totals.structured_failures -le $MaxStructuredFailures) "<= $MaxStructuredFailures" $Totals.structured_failures))
+    $Checks.Add((New-Check "structured_missing_field_failures" ([int]$Totals.structured_missing_field_failures -le $MaxMissingFieldFailures) "<= $MaxMissingFieldFailures" $Totals.structured_missing_field_failures))
+    $Checks.Add((New-Check "structured_repair_failures" ([int]$Totals.structured_repair_failures -le $MaxStructuredRepairFailures) "<= $MaxStructuredRepairFailures" $Totals.structured_repair_failures))
     $Checks.Add((New-Check "missing_field_issue_count" ([int]$Totals.missing_field_issue_count -le $MaxMissingFieldIssues) "<= $MaxMissingFieldIssues" $Totals.missing_field_issue_count))
     $Checks.Add((New-Check "fallback_rate" ([double]$Totals.fallback_rate -le $MaxFallbackRate) "<= $MaxFallbackRate" $Totals.fallback_rate))
     $Checks.Add((New-Check "action_drift_rate" ([double]$Totals.action_drift_rate -le $MaxActionDriftRate) "<= $MaxActionDriftRate" $Totals.action_drift_rate))
@@ -126,6 +135,8 @@ $Result = [ordered]@{
         }
     }
     validation_exit = $ValidationExit
+    llm_health_exit = $(if ($null -eq $ValidationSummary) { $null } else { $ValidationSummary.llm_health_exit })
+    llm_health_log = $(if ($null -eq $ValidationSummary) { $null } else { $ValidationSummary.llm_health_log })
     validation_summary = [string]$ValidationSummaryPath
     matrix_summary = [string]$MatrixSummaryPath
     audit_json = [string]$AuditJsonPath

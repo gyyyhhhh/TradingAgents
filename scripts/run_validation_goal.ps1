@@ -1,7 +1,7 @@
 param(
     [string]$Python = "",
     [string]$TradeDate = "2026-06-18",
-    [int]$ModeTimeoutSeconds = 240,
+    [int]$ModeTimeoutSeconds = 600,
     [switch]$SkipLiveApi,
     [string]$OutputDir = ""
 )
@@ -63,7 +63,17 @@ $TestExit = Invoke-Logged "targeted pytest" $TestLog {
         tests\test_trade_committee_metrics.py `
         tests\test_recommendation_report_portfolio_risk.py `
         tests\test_audit_validation_goal.py `
+        tests\test_validation_goal_script_static.py `
+        tests\test_regression_suite_script_static.py `
         -q
+}
+
+$HealthExit = 0
+$HealthLog = Join-Path $OutputDir "llm_health.log"
+if (-not $SkipLiveApi) {
+    $HealthExit = Invoke-Logged "llm health preflight" $HealthLog {
+        & $Python scripts\check_llm_health.py --timeout-seconds 60
+    }
 }
 
 $MatrixDir = Join-Path $OutputDir "schema_mode_matrix"
@@ -76,6 +86,9 @@ if ($SkipLiveApi) {
         New-Item -ItemType Directory -Force $MatrixDir | Out-Null
         Copy-Item $ExistingMatrix (Join-Path $MatrixDir "matrix_summary.json") -Force
     }
+} elseif ($HealthExit -ne 0) {
+    Write-Host "Skipping live compact/full matrix because LLM health preflight failed."
+    $MatrixExit = $HealthExit
 } else {
     $MatrixExit = Invoke-Logged "live compact/full matrix" $MatrixLog {
         & $Python scripts\run_schema_mode_matrix.py `
@@ -100,6 +113,7 @@ $AuditLog = Join-Path $OutputDir "validation_goal_audit.log"
 $AuditExit = Invoke-Logged "validation goal audit" $AuditLog {
     & $Python scripts\audit_validation_goal.py `
         --matrix-summary $MatrixSummary `
+        --llm-health-log $HealthLog `
         --output-json $AuditJson `
         --output-md $AuditMd
 }
@@ -107,6 +121,8 @@ $AuditExit = Invoke-Logged "validation goal audit" $AuditLog {
 $Summary = [ordered]@{
     output_dir = [string]$OutputDir
     pytest_exit = $TestExit
+    llm_health_exit = $HealthExit
+    llm_health_log = [string]$HealthLog
     matrix_exit = $MatrixExit
     audit_exit = $AuditExit
     matrix_summary = [string]$MatrixSummary
@@ -117,7 +133,7 @@ $SummaryPath = Join-Path $OutputDir "validation_goal_summary.json"
 $Summary | ConvertTo-Json -Depth 4 | Set-Content -Path $SummaryPath -Encoding UTF8
 
 Write-Host "Summary: $SummaryPath"
-if ($TestExit -ne 0 -or $MatrixExit -ne 0 -or $AuditExit -ne 0) {
+if ($TestExit -ne 0 -or $HealthExit -ne 0 -or $MatrixExit -ne 0 -or $AuditExit -ne 0) {
     Pop-Location
     exit 1
 }
