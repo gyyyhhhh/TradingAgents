@@ -1,5 +1,45 @@
 # CHANGELOG_LOCAL
 
+## 2026-06-26 - Recommendation Performance Tracker v1
+
+Branch: `performance-tracker-v1`
+
+Goal:
+- Add a first version of recommendation outcome tracking without changing the stable portfolio-risk tag.
+- Record recommendation snapshots outside git under `local_state/recommendation_tracking/snapshots/`.
+- Evaluate later price performance from local/mock CSV data and generate `performance_summary.json` plus `performance_report.md`.
+
+Implemented:
+- `tradingagents/recommender/performance_tracker/`
+  - `schemas.py`: Pydantic schemas for snapshots, price points, outcomes, and summary output.
+  - `recommendation_store.py`: load current `recommendation.json`, normalize recommendation fields, save/query snapshots.
+  - `price_loader.py`: local CSV and mapping-based mock price loaders.
+  - `outcome_calculator.py`: 1/5/10/20 day returns, MAE/MFE, stop-loss/take-profit hit flags, benchmark excess returns.
+  - `benchmark_calculator.py`: default benchmark mapping (`us_equity -> SPY`, `a_share -> 000300.SH`, `crypto -> BTC`).
+  - `performance_reporter.py`: aggregate win rates, return averages, score/action/sector buckets, JSON and Markdown report output.
+  - `tracker_pipeline.py`: end-to-end snapshot recording and evaluation pipeline.
+- Scripts:
+  - `scripts/record_recommendation_snapshot.py`
+  - `scripts/evaluate_recommendation_performance.py`
+  - `scripts/run_performance_tracker_validation.ps1`
+- Tests:
+  - `tests/test_performance_tracker_schemas.py`
+  - `tests/test_recommendation_store.py`
+  - `tests/test_outcome_calculator.py`
+  - `tests/test_benchmark_calculator.py`
+  - `tests/test_performance_tracker_pipeline.py`
+
+Validation:
+- Targeted performance tracker tests: `9 passed`
+- Performance tracker smoke: generated `performance_summary.json` and `performance_report.md` from mock `recommendation.json` plus mock price CSV
+- Full pytest: `462 passed, 1 skipped, 84 subtests passed`
+- `run_validation_goal.ps1 -SkipLiveApi`: targeted validation `80 passed`, audit `complete=true`
+
+Notes:
+- No database, frontend charting, live attribution, or high-frequency execution analytics in v1.
+- `reports/`, `local_state/`, `.env`, cache, and generated validation outputs remain excluded from git.
+- Stable tag `stable-20260626-portfolio-risk-v1` was not moved.
+
 ## 2026-06-26 - Portfolio Risk 稳定基线验收完成
 
 Stable baseline: `stable-20260626-portfolio-risk-v1`

@@ -82,7 +82,13 @@ $MatrixExit = 0
 if ($SkipLiveApi) {
     Write-Host "Skipping live API matrix by request."
     $ExistingMatrix = Join-Path $RepoRoot "reports\schema_mode_matrix_live_9x60s\matrix_summary.json"
-    if (Test-Path $ExistingMatrix) {
+    if (-not (Test-Path $ExistingMatrix)) {
+        $ExistingMatrix = Get-ChildItem -LiteralPath (Join-Path $RepoRoot "reports") -Recurse -Filter "matrix_summary.json" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like "*schema_mode_matrix*" } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+    }
+    if ($ExistingMatrix -and (Test-Path -LiteralPath $ExistingMatrix)) {
         New-Item -ItemType Directory -Force $MatrixDir | Out-Null
         Copy-Item $ExistingMatrix (Join-Path $MatrixDir "matrix_summary.json") -Force
     }
