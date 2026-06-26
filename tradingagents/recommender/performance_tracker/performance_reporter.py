@@ -41,6 +41,14 @@ def _group_summary(rows: list[RecommendationOutcome]) -> dict[str, Any]:
     }
 
 
+def _gate_label(row: RecommendationOutcome) -> str:
+    return "afml_gated" if row.afml_gate_active else "not_gated"
+
+
+def _portfolio_scaled_label(row: RecommendationOutcome) -> str:
+    return "portfolio_scaled" if row.portfolio_scaled else "not_scaled"
+
+
 def build_summary(
     snapshot: RecommendationSnapshot,
     outcomes: list[RecommendationOutcome],
@@ -50,10 +58,14 @@ def build_summary(
     by_action: dict[str, list[RecommendationOutcome]] = defaultdict(list)
     by_score_bucket: dict[str, list[RecommendationOutcome]] = defaultdict(list)
     by_sector: dict[str, list[RecommendationOutcome]] = defaultdict(list)
+    by_afml_gate: dict[str, list[RecommendationOutcome]] = defaultdict(list)
+    by_portfolio_scaled: dict[str, list[RecommendationOutcome]] = defaultdict(list)
     for row in outcomes:
         by_action[row.action.upper()].append(row)
         by_score_bucket[_score_bucket(row.final_score)].append(row)
         by_sector[row.sector or "unknown"].append(row)
+        by_afml_gate[_gate_label(row)].append(row)
+        by_portfolio_scaled[_portfolio_scaled_label(row)].append(row)
     return PerformanceSummary(
         run_id=snapshot.run_id,
         trade_date=snapshot.trade_date,
@@ -72,42 +84,44 @@ def build_summary(
         by_action={key: _group_summary(value) for key, value in sorted(by_action.items())},
         by_score_bucket={key: _group_summary(value) for key, value in sorted(by_score_bucket.items())},
         by_sector={key: _group_summary(value) for key, value in sorted(by_sector.items())},
+        by_afml_gate={key: _group_summary(value) for key, value in sorted(by_afml_gate.items())},
+        by_portfolio_scaled={key: _group_summary(value) for key, value in sorted(by_portfolio_scaled.items())},
         outcomes=outcomes,
     )
 
 
 def render_markdown(summary: PerformanceSummary) -> str:
     lines = [
-        "# Recommendation Performance Report",
+        "# 推荐表现评估报告",
         "",
-        "This report evaluates historical recommendation outcomes. It is for research review only and is not investment advice.",
+        "本报告用于评估历史推荐后的真实表现，仅供研究复盘，不构成投资建议。",
         "",
-        f"- Run ID: `{summary.run_id}`",
-        f"- Trade date: `{summary.trade_date}`",
-        f"- Market: `{summary.market}`",
-        f"- Benchmark: `{summary.benchmark_symbol}`",
-        f"- Total recommendations: `{summary.total_recommendations}`",
-        f"- Evaluated recommendations: `{summary.evaluated_recommendations}`",
-        f"- Missing price data: `{summary.missing_price_data}`",
+        f"- 运行 ID: `{summary.run_id}`",
+        f"- 推荐日期: `{summary.trade_date}`",
+        f"- 市场: `{summary.market}`",
+        f"- 基准: `{summary.benchmark_symbol}`",
+        f"- 推荐总数: `{summary.total_recommendations}`",
+        f"- 已评估数量: `{summary.evaluated_recommendations}`",
+        f"- 缺失价格数据: `{summary.missing_price_data}`",
         "",
-        "## Summary Metrics",
+        "## 汇总指标",
         "",
-        f"- Win rate 5d: `{summary.win_rate_5d}`",
-        f"- Win rate 20d: `{summary.win_rate_20d}`",
-        f"- Avg return 5d: `{summary.avg_return_5d}`",
-        f"- Avg return 20d: `{summary.avg_return_20d}`",
-        f"- Avg excess return 20d: `{summary.avg_excess_return_20d}`",
-        f"- Stop loss hit rate: `{summary.stop_loss_hit_rate}`",
-        f"- Take profit hit rate: `{summary.take_profit_hit_rate}`",
+        f"- 5日胜率: `{summary.win_rate_5d}`",
+        f"- 20日胜率: `{summary.win_rate_20d}`",
+        f"- 5日平均收益: `{summary.avg_return_5d}`",
+        f"- 20日平均收益: `{summary.avg_return_20d}`",
+        f"- 20日平均超额收益: `{summary.avg_excess_return_20d}`",
+        f"- 止损触发率: `{summary.stop_loss_hit_rate}`",
+        f"- 止盈触发率: `{summary.take_profit_hit_rate}`",
         "",
-        "## Outcomes",
+        "## 单票结果",
         "",
-        "| Symbol | Action | Score | Return 5d | Return 20d | Excess 20d | Beat Benchmark | Stop | Target |",
-        "|---|---|---:|---:|---:|---:|---|---|---|",
+        "| 标的 | 动作 | 分数 | 5日收益 | 20日收益 | 20日超额 | 跑赢基准 | AFML闸门 | 组合压仓 | 止损 | 止盈 |",
+        "|---|---|---:|---:|---:|---:|---|---|---|---|---|",
     ]
     for row in summary.outcomes:
         lines.append(
-            "| {symbol} | {action} | {score} | {r5} | {r20} | {ex20} | {beat} | {stop} | {target} |".format(
+            "| {symbol} | {action} | {score} | {r5} | {r20} | {ex20} | {beat} | {gate} | {scaled} | {stop} | {target} |".format(
                 symbol=row.symbol,
                 action=row.action,
                 score="" if row.final_score is None else round(row.final_score, 3),
@@ -115,17 +129,21 @@ def render_markdown(summary: PerformanceSummary) -> str:
                 r20="" if row.return_20d is None else round(row.return_20d, 6),
                 ex20="" if row.excess_return_20d is None else round(row.excess_return_20d, 6),
                 beat="" if row.outperformed_benchmark is None else row.outperformed_benchmark,
+                gate=row.afml_gate_active,
+                scaled=row.portfolio_scaled,
                 stop=row.stop_loss_hit,
                 target=row.take_profit_hit,
             )
         )
-    lines.extend(["", "## Grouped Metrics", ""])
+    lines.extend(["", "## 分组指标", ""])
     for title, groups in (
-        ("By Action", summary.by_action),
-        ("By Score Bucket", summary.by_score_bucket),
-        ("By Sector", summary.by_sector),
+        ("按动作", summary.by_action),
+        ("按分数分层", summary.by_score_bucket),
+        ("按行业", summary.by_sector),
+        ("按AFML闸门", summary.by_afml_gate),
+        ("按组合压仓", summary.by_portfolio_scaled),
     ):
-        lines.extend([f"### {title}", "", "| Group | Count | Evaluated | Win 20d | Avg Return 20d | Avg Excess 20d |", "|---|---:|---:|---:|---:|---:|"])
+        lines.extend([f"### {title}", "", "| 分组 | 数量 | 已评估 | 20日胜率 | 20日平均收益 | 20日平均超额 |", "|---|---:|---:|---:|---:|---:|"])
         for key, data in groups.items():
             lines.append(
                 f"| {key} | {data.get('count')} | {data.get('evaluated')} | {data.get('win_rate_20d')} | {data.get('avg_return_20d')} | {data.get('avg_excess_return_20d')} |"

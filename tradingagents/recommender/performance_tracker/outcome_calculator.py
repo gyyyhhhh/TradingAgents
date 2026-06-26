@@ -56,6 +56,59 @@ def _take_profit_hit(item: RecommendationSymbolSnapshot, points: list[PricePoint
     return any((point.high if point.high is not None else point.close) >= item.take_profit for point in points[start_index:end_index])
 
 
+def _safe_float(value: object) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _decision_adjustments(item: RecommendationSymbolSnapshot) -> dict:
+    source = item.source if isinstance(item.source, dict) else {}
+    adjustments = source.get("decision_adjustments")
+    return adjustments if isinstance(adjustments, dict) else {}
+
+
+def _gate_metadata(item: RecommendationSymbolSnapshot) -> dict[str, object]:
+    adjustments = _decision_adjustments(item)
+    direct_gate = adjustments.get("backtest_gate") if isinstance(adjustments.get("backtest_gate"), dict) else {}
+    portfolio_control = (
+        adjustments.get("portfolio_risk_control")
+        if isinstance(adjustments.get("portfolio_risk_control"), dict)
+        else {}
+    )
+    portfolio_gate = (
+        portfolio_control.get("backtest_gate")
+        if isinstance(portfolio_control.get("backtest_gate"), dict)
+        else {}
+    )
+    gate = direct_gate or portfolio_gate
+    active = bool(gate.get("active")) if isinstance(gate, dict) else False
+    reason = str((gate or {}).get("summary") or "") if isinstance(gate, dict) else ""
+    before = _safe_float(portfolio_control.get("position_before"))
+    after = (
+        _safe_float(portfolio_control.get("position_final"))
+        or _safe_float(portfolio_control.get("position_after_sector_cap"))
+        or _safe_float(portfolio_control.get("position_after"))
+    )
+    scale = _safe_float(portfolio_control.get("scale"))
+    scaled = bool(
+        (before is not None and after is not None and after < before - 1e-9)
+        or (scale is not None and scale < 0.999)
+        or portfolio_control.get("sector_scale") is not None
+    )
+    return {
+        "afml_gate_active": active,
+        "afml_gate_reason": reason,
+        "portfolio_position_before": before,
+        "portfolio_position_after": after,
+        "portfolio_scaled": scaled,
+        "portfolio_scale": scale,
+    }
+
+
 def _excess_return(action: str, raw_return: float | None, benchmark_return: float | None) -> float | None:
     if raw_return is None or benchmark_return is None:
         return None
@@ -101,6 +154,7 @@ class OutcomeCalculator:
         benchmark_symbol: str,
         benchmark_returns: dict[int, float | None],
     ) -> RecommendationOutcome:
+        metadata = _gate_metadata(item)
         points = self.price_loader.load_prices(item.symbol, start_date=snapshot.trade_date)
         start_index = _first_index_on_or_after(points, snapshot.trade_date)
         if start_index is None:
@@ -114,6 +168,7 @@ class OutcomeCalculator:
                 recommended_position=item.recommended_position,
                 sector=item.sector,
                 benchmark_symbol=benchmark_symbol,
+                **metadata,
                 missing_price_data=True,
                 missing_reason="no price data on or after trade_date",
             )
@@ -154,6 +209,7 @@ class OutcomeCalculator:
             stop_loss_hit=_stop_hit(item, points, start_index),
             take_profit_hit=_take_profit_hit(item, points, start_index),
             outperformed_benchmark=_outperformed(item.action, returns[20], benchmark_returns.get(20)),
+            **metadata,
             missing_price_data=returns[20] is None,
             missing_reason="" if returns[20] is not None else "not enough future price data for 20d horizon",
         )

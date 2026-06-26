@@ -1,5 +1,46 @@
 # CHANGELOG_LOCAL
 
+## 2026-06-26 - Historical Replay & Score Calibration v1
+
+Branch: `historical-replay-v1`
+
+Goal:
+- 在不新增分析员、不改稳定基线标签的前提下，增加历史样本回放评估。
+- 将过去多个交易日期的荐股结果保存为 snapshot，再用 Performance Tracker 统一评估后续 1/5/10/20 日表现。
+- 回答四个核心校准问题：高分票是否更强、BUY 是否优于 WATCH、组合风控压仓是否降低风险、AFML 闸门处理的票后续表现是否更弱。
+
+Applied book principles:
+- `Machine Learning for Asset Managers`: 把单次推荐改成多日期样本外回放，用分数分层、动作分组、AFML 闸门分组和组合压仓分组检验排序与风控是否真的有效，避免只看单次报告。
+- `Designing Data-Intensive Applications`: 将历史回放设计成可复跑批处理流程，保留 recommendation snapshot、performance summary、manifest 和派生报告，保证 lineage 清晰，输出可再生成。
+
+Implemented:
+- `scripts/run_historical_replay.py`
+  - 输入历史日期列表或日期文件。
+  - 每个日期单独运行 recommender，保存 `runs/<date>/recommendation.json`。
+  - 复用 Performance Tracker 生成 `evaluations/<date>/performance_summary.json` 和 `performance_report.md`。
+  - 最终输出 `historical_replay_summary.json`、`historical_replay_report.md`、`historical_replay_manifest.json`。
+- `scripts/evaluate_historical_replay.py`
+  - 聚合多个 `performance_summary.json`。
+  - 输出总胜率、超额收益、最大不利波动、仓位加权收益、动作分组、分数分层、置信度分层、行业分组、市场分组。
+  - 新增校准价差：`BUY-WATCH`、高分-低分、AFML 闸门-未闸门、组合压仓-未压仓 MAE。
+- Performance Tracker outcome 增强：
+  - 新增 `afml_gate_active`、`afml_gate_reason`。
+  - 新增 `portfolio_position_before`、`portfolio_position_after`、`portfolio_scaled`、`portfolio_scale`。
+  - 单次 performance report 同步显示 AFML 闸门和组合压仓状态。
+- Tests:
+  - `tests/test_historical_replay.py`
+  - 覆盖日期解析、历史汇总校准、假荐股器批量回放、输出文件生成、AFML/组合压仓分组。
+
+Validation:
+- Historical replay targeted tests: `4 passed`
+- Performance tracker + historical replay tests: `13 passed`
+- Full pytest: `466 passed, 1 skipped, 84 subtests passed`
+
+Notes:
+- 本轮不引入新数据源、不新增 agent、不改变真实交易能力。
+- 默认 `run_historical_replay.py` 不调用原 TradingAgents 团队；如需逐票深度团队分析，显式加 `--run-tradingagents`。
+- 生成的 `reports/`、`local_state/`、snapshot 和 replay 输出继续留在 git 外。
+
 ## 2026-06-26 - Recommendation Performance Tracker v1
 
 Branch: `performance-tracker-v1`

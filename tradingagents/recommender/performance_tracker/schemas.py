@@ -73,6 +73,12 @@ class RecommendationOutcome(BaseModel):
     stop_loss_hit: bool = False
     take_profit_hit: bool = False
     outperformed_benchmark: bool | None = None
+    afml_gate_active: bool = False
+    afml_gate_reason: str = ""
+    portfolio_position_before: float | None = None
+    portfolio_position_after: float | None = None
+    portfolio_scaled: bool = False
+    portfolio_scale: float | None = None
     missing_price_data: bool = False
     missing_reason: str = ""
 
@@ -95,4 +101,6 @@ class PerformanceSummary(BaseModel):
     by_action: dict[str, dict[str, Any]] = Field(default_factory=dict)
     by_score_bucket: dict[str, dict[str, Any]] = Field(default_factory=dict)
     by_sector: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    by_afml_gate: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    by_portfolio_scaled: dict[str, dict[str, Any]] = Field(default_factory=dict)
     outcomes: list[RecommendationOutcome] = Field(default_factory=list)
