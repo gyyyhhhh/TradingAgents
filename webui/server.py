@@ -139,6 +139,106 @@ def _read_body(handler: BaseHTTPRequestHandler) -> dict:
     return json.loads(raw.decode("utf-8"))
 
 
+def _api_key_env_for_provider(provider: str) -> str | None:
+    try:
+        from tradingagents.llm_clients.api_key_env import PROVIDER_API_KEY_ENV
+
+        return PROVIDER_API_KEY_ENV.get(provider.lower())
+    except Exception:
+        fallback = {
+            "openai": "OPENAI_API_KEY",
+            "openai-compatible": "OPENAI_API_KEY",
+            "anthropic": "ANTHROPIC_API_KEY",
+            "google": "GOOGLE_API_KEY",
+            "azure": "AZURE_OPENAI_API_KEY",
+            "xai": "XAI_API_KEY",
+            "deepseek": "DEEPSEEK_API_KEY",
+            "qwen": "DASHSCOPE_API_KEY",
+            "qwen-cn": "DASHSCOPE_CN_API_KEY",
+            "glm": "ZHIPU_API_KEY",
+            "glm-cn": "ZHIPU_CN_API_KEY",
+            "minimax": "MINIMAX_API_KEY",
+            "minimax-cn": "MINIMAX_CN_API_KEY",
+            "openrouter": "OPENROUTER_API_KEY",
+            "ollama": None,
+        }
+        return fallback.get(provider.lower())
+
+
+def _clean_env_value(name: str, value: str) -> str:
+    text = str(value or "").strip()
+    if "\n" in text or "\r" in text:
+        raise ValueError(f"{name} 不能包含换行")
+    return text
+
+
+def _write_env_updates(updates: dict[str, str | None]) -> None:
+    env_path = PROJECT_ROOT / ".env"
+    lines = env_path.read_text(encoding="utf-8-sig").splitlines() if env_path.exists() else []
+    seen: set[str] = set()
+    output: list[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in line:
+            output.append(line)
+            continue
+        key, _old_value = line.split("=", 1)
+        key = key.strip()
+        if key not in updates:
+            output.append(line)
+            continue
+        seen.add(key)
+        value = updates[key]
+        if value is None or value == "":
+            continue
+        output.append(f"{key}={value}")
+
+    for key, value in updates.items():
+        if key in seen or value is None or value == "":
+            continue
+        output.append(f"{key}={value}")
+
+    env_path.write_text("\n".join(output).rstrip() + "\n", encoding="utf-8")
+
+    for key, value in updates.items():
+        if value is None or value == "":
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+
+
+def _apply_global_model_config(payload: dict) -> dict:
+    provider = _clean_env_value("provider", payload.get("provider") or "").lower()
+    model = _clean_env_value("model", payload.get("model") or "")
+    base_url = _clean_env_value("base_url", payload.get("base_url") or "")
+    api_key = _clean_env_value("api_key", payload.get("api_key") or "")
+    if not provider:
+        raise ValueError("缺少模型供应商")
+    if not model:
+        raise ValueError("缺少模型名")
+    if provider == "openai-compatible" and not base_url:
+        raise ValueError("OpenAI 兼容接口需要 Base URL")
+
+    key_env = _api_key_env_for_provider(provider)
+    if key_env and not api_key:
+        raise ValueError("缺少 API Key")
+
+    updates: dict[str, str | None] = {
+        "TRADINGAGENTS_LLM_PROVIDER": provider,
+        "TRADINGAGENTS_QUICK_THINK_LLM": model,
+        "TRADINGAGENTS_DEEP_THINK_LLM": model,
+        "TRADINGAGENTS_LLM_BACKEND_URL": base_url or None,
+    }
+    if provider == "ollama":
+        updates["OLLAMA_BASE_URL"] = base_url or "http://localhost:11434/v1"
+    if key_env and api_key:
+        updates[key_env] = api_key
+
+    _write_env_updates(updates)
+    return _load_env_preview()
+
+
 def _safe_path(root: Path, raw: str) -> Path | None:
     rel = unquote(raw).lstrip("/").replace("/", os.sep)
     target = (root / rel).resolve()
@@ -171,7 +271,9 @@ def _load_env_preview() -> dict:
                 continue
             key, value = line.split("=", 1)
             values[key.strip()] = value.strip().strip('"').strip("'")
-    api_key = values.get("OPENAI_API_KEY") or ""
+    provider = values.get("TRADINGAGENTS_LLM_PROVIDER", "") or os.environ.get("TRADINGAGENTS_LLM_PROVIDER", "")
+    key_env = _api_key_env_for_provider(provider or "openai") or "OPENAI_API_KEY"
+    api_key = os.environ.get(key_env) or values.get(key_env) or ""
     fred_key = (
         os.environ.get("FRED_API_KEY")
         or os.environ.get("TRADINGAGENTS_FRED_API_KEY")
@@ -180,11 +282,12 @@ def _load_env_preview() -> dict:
         or ""
     )
     return {
-        "provider": values.get("TRADINGAGENTS_LLM_PROVIDER", ""),
+        "provider": provider,
         "quick_model": values.get("TRADINGAGENTS_QUICK_THINK_LLM", ""),
         "deep_model": values.get("TRADINGAGENTS_DEEP_THINK_LLM", ""),
         "endpoint": values.get("TRADINGAGENTS_LLM_BACKEND_URL", ""),
         "key_suffix": api_key[-4:] if len(api_key) >= 4 else "",
+        "key_env": key_env or "",
         "fred_key_suffix": fred_key[-4:] if len(fred_key) >= 4 else "",
         "rsshub_base_url": values.get("RSSHUB_BASE_URL", ""),
     }
@@ -632,6 +735,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
+
+        if path == "/api/model-config/apply":
+            try:
+                params = _read_body(self)
+                config = _apply_global_model_config(params)
+            except ValueError as exc:
+                _json(self, {"error": str(exc)}, 400)
+                return
+            except Exception as exc:
+                _json(self, {"error": f"应用模型配置失败: {exc}"}, 500)
+                return
+            _json(self, {"config": config})
+            return
 
         if path in ("/api/run", "/api/recommend"):
             if any(job.status == "running" for job in JOBS.values()):

@@ -99,20 +99,9 @@ def _apply_runtime_llm_settings(params: dict[str, Any]) -> None:
         if provider == "ollama":
             os.environ["OLLAMA_BASE_URL"] = base_url
 
-    key_env_by_provider = {
-        "openai": "OPENAI_API_KEY",
-        "openai-compatible": "OPENAI_API_KEY",
-        "deepseek": "DEEPSEEK_API_KEY",
-        "xai": "XAI_API_KEY",
-        "openrouter": "OPENROUTER_API_KEY",
-        "qwen": "DASHSCOPE_API_KEY",
-        "qwen-cn": "DASHSCOPE_CN_API_KEY",
-        "glm": "ZHIPU_API_KEY",
-        "glm-cn": "ZHIPU_CN_API_KEY",
-        "minimax": "MINIMAX_API_KEY",
-        "minimax-cn": "MINIMAX_CN_API_KEY",
-    }
-    key_env = key_env_by_provider.get(provider)
+    from tradingagents.llm_clients.api_key_env import PROVIDER_API_KEY_ENV
+
+    key_env = PROVIDER_API_KEY_ENV.get(provider)
     if api_key and key_env:
         os.environ[key_env] = api_key
 

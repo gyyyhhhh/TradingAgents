@@ -12,9 +12,11 @@ import {
   FileText,
   Gauge,
   History,
+  KeyRound,
   LineChart,
   Loader2,
   MonitorCheck,
+  Plus,
   Play,
   RefreshCcw,
   Search,
@@ -43,6 +45,7 @@ import {
 } from "recharts";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  applyGlobalModelConfig,
   deleteReport as deleteReportApi,
   getConfig,
   getDoctor,
@@ -84,6 +87,7 @@ import type {
   LlmMode,
   LlmSettings,
   LogItem,
+  ModelProviderProfile,
   RecommendationReport,
   ReportItem,
   ViewId,
@@ -92,6 +96,7 @@ import type {
 const NAV_ITEMS: Array<{ id: ViewId; label: string; icon: LucideIcon; eyebrow: string }> = [
   { id: "run", label: "运行分析", icon: Activity, eyebrow: "单标投研" },
   { id: "recommend", label: "智能荐股", icon: TrendingUp, eyebrow: "准确优先" },
+  { id: "models", label: "模型配置", icon: BrainCircuit, eyebrow: "供应商与密钥" },
   { id: "reports", label: "报告中心", icon: FileText, eyebrow: "历史报告" },
   { id: "diagnostics", label: "系统诊断", icon: MonitorCheck, eyebrow: "数据与模型" },
   { id: "logs", label: "运行日志", icon: ClipboardList, eyebrow: "任务状态" },
@@ -134,6 +139,205 @@ const COMMITTEE_MEMBERS = [
 ];
 
 const CHART_COLORS = ["#2f8f83", "#c98b3c", "#b6544a", "#385a73", "#776b52"];
+
+const MODEL_PROFILE_STORAGE_KEY = "tradingagents.modelProviderProfiles.v1";
+
+const API_PROVIDER_OPTIONS = [
+  {
+    value: "openai-compatible",
+    label: "OpenAI 兼容 (/v1/chat/completions)",
+    defaultBaseUrl: "",
+    models: ["gpt-5.4-mini", "gpt-5.4", "gpt-5.5"],
+  },
+  {
+    value: "openai",
+    label: "OpenAI Responses",
+    defaultBaseUrl: "",
+    models: ["gpt-5.4-mini", "gpt-5.5", "gpt-5.4"],
+  },
+  {
+    value: "anthropic",
+    label: "Anthropic Messages (/v1/messages)",
+    defaultBaseUrl: "",
+    models: ["claude-sonnet-4-6", "claude-haiku-4-5", "claude-opus-4-8"],
+  },
+  {
+    value: "deepseek",
+    label: "DeepSeek",
+    defaultBaseUrl: "",
+    models: ["deepseek-chat", "deepseek-reasoner", "deepseek-v4-pro"],
+  },
+  {
+    value: "openrouter",
+    label: "OpenRouter",
+    defaultBaseUrl: "https://openrouter.ai/api/v1",
+    models: ["openai/gpt-5.4-mini", "anthropic/claude-sonnet-4-6"],
+  },
+  {
+    value: "google",
+    label: "Google Gemini",
+    defaultBaseUrl: "",
+    models: ["gemini-3.5-flash", "gemini-2.5-pro", "gemini-2.5-flash"],
+  },
+  {
+    value: "xai",
+    label: "xAI",
+    defaultBaseUrl: "",
+    models: ["grok-4.3", "grok-4-fast-reasoning", "grok-build-0.1"],
+  },
+  {
+    value: "qwen-cn",
+    label: "Qwen 中国",
+    defaultBaseUrl: "",
+    models: ["qwen3.7-max", "qwen3.6-plus", "qwen3.6-flash"],
+  },
+  {
+    value: "glm-cn",
+    label: "智谱 GLM 中国",
+    defaultBaseUrl: "",
+    models: ["glm-5.1", "glm-5", "glm-5-turbo"],
+  },
+  {
+    value: "minimax-cn",
+    label: "MiniMax 中国",
+    defaultBaseUrl: "",
+    models: ["MiniMax-M2.7", "MiniMax-M2.7-highspeed", "MiniMax-M2.5"],
+  },
+  {
+    value: "azure",
+    label: "Azure OpenAI",
+    defaultBaseUrl: "",
+    models: ["your-deployment-name"],
+  },
+];
+
+function providerLabel(provider: string) {
+  return API_PROVIDER_OPTIONS.find((option) => option.value === provider)?.label || provider || "-";
+}
+
+function defaultModelsForProvider(provider: string) {
+  return API_PROVIDER_OPTIONS.find((option) => option.value === provider)?.models || ["gpt-5.4-mini"];
+}
+
+function defaultBaseUrlForProvider(provider: string) {
+  return API_PROVIDER_OPTIONS.find((option) => option.value === provider)?.defaultBaseUrl || "";
+}
+
+function createProfileId() {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return `model-${globalThis.crypto.randomUUID()}`;
+  }
+  return `model-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function normalizeModels(models: string[]) {
+  return Array.from(new Set(models.map((model) => model.trim()).filter(Boolean)));
+}
+
+function maskApiKey(value?: string) {
+  const key = String(value || "").trim();
+  if (!key) return "未保存";
+  if (key.length <= 8) return "****";
+  return `${key.slice(0, 4)}...${key.slice(-4)}`;
+}
+
+function normalizeProfile(raw: unknown): ModelProviderProfile | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Partial<ModelProviderProfile>;
+  const models = normalizeModels(Array.isArray(item.models) ? item.models.map(String) : []);
+  const name = String(item.name || "").trim();
+  const provider = String(item.provider || "").trim();
+  const apiKey = String(item.api_key || "").trim();
+  if (!name || !provider || !apiKey || models.length === 0) return null;
+  const now = new Date().toISOString();
+  const selectedModel = String(item.selected_model || models[0]).trim();
+  return {
+    id: String(item.id || createProfileId()),
+    name,
+    provider,
+    base_url: String(item.base_url || "").trim(),
+    api_key: apiKey,
+    models,
+    selected_model: models.includes(selectedModel) ? selectedModel : models[0],
+    created_at: String(item.created_at || now),
+    updated_at: String(item.updated_at || now),
+    last_used_at: item.last_used_at ? String(item.last_used_at) : undefined,
+  };
+}
+
+function loadModelProfiles() {
+  try {
+    const raw = window.localStorage.getItem(MODEL_PROFILE_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map(normalizeProfile).filter(Boolean) as ModelProviderProfile[];
+  } catch {
+    return [];
+  }
+}
+
+function saveModelProfiles(profiles: ModelProviderProfile[]) {
+  window.localStorage.setItem(MODEL_PROFILE_STORAGE_KEY, JSON.stringify(profiles));
+}
+
+function sortProfiles(profiles: ModelProviderProfile[]) {
+  return [...profiles].sort((a, b) => {
+    const left = a.last_used_at || a.updated_at || a.created_at;
+    const right = b.last_used_at || b.updated_at || b.created_at;
+    return right.localeCompare(left);
+  });
+}
+
+function profileFromForm(data: FormData): ModelProviderProfile | null {
+  const mode = String(data.get("llm_mode") || "");
+  const shouldSave = String(data.get("llm_save_history") || "") === "on";
+  if (mode !== "api" || !shouldSave) return null;
+  const provider = String(data.get("llm_provider") || "openai-compatible").trim();
+  const model = String(data.get("llm_model") || "").trim();
+  const baseUrl = String(data.get("llm_base_url") || "").trim();
+  const apiKey = String(data.get("llm_api_key") || "").trim();
+  if (!provider || !model || !apiKey) return null;
+  const now = new Date().toISOString();
+  const name =
+    String(data.get("llm_profile_name") || "").trim() ||
+    `${providerLabel(provider)} · ${model}`;
+  return {
+    id: createProfileId(),
+    name,
+    provider,
+    base_url: baseUrl,
+    api_key: apiKey,
+    models: [model],
+    selected_model: model,
+    created_at: now,
+    updated_at: now,
+    last_used_at: now,
+  };
+}
+
+function upsertProfile(profiles: ModelProviderProfile[], next: ModelProviderProfile) {
+  const now = new Date().toISOString();
+  const existingIndex = profiles.findIndex(
+    (profile) =>
+      profile.id === next.id ||
+      (profile.provider === next.provider &&
+        (profile.base_url || "") === (next.base_url || "") &&
+        profile.api_key === next.api_key),
+  );
+  if (existingIndex === -1) return sortProfiles([next, ...profiles]);
+  const existing = profiles[existingIndex];
+  const merged = {
+    ...existing,
+    ...next,
+    id: existing.id,
+    created_at: existing.created_at,
+    models: normalizeModels([...existing.models, ...next.models]),
+    updated_at: now,
+    last_used_at: next.last_used_at || now,
+  };
+  return sortProfiles(profiles.map((profile, index) => (index === existingIndex ? merged : profile)));
+}
 
 function getHashView(): ViewId {
   const raw = String(window.location.hash || "#run").replace("#", "");
@@ -198,6 +402,9 @@ function App() {
   const [deleteTarget, setDeleteTarget] = useState<string>("");
   const [runLlmMode, setRunLlmMode] = useState<LlmMode>("env");
   const [recommendLlmMode, setRecommendLlmMode] = useState<LlmMode>("env");
+  const [modelProfiles, setModelProfiles] = useState<ModelProviderProfile[]>(() => loadModelProfiles());
+  const [runProfileId, setRunProfileId] = useState("manual");
+  const [recommendProfileId, setRecommendProfileId] = useState("manual");
   const timerRef = useRef<number | null>(null);
 
   const activeMeta = NAV_ITEMS.find((item) => item.id === activeView) || NAV_ITEMS[0];
@@ -241,6 +448,73 @@ function App() {
       if (timerRef.current) window.clearInterval(timerRef.current);
     };
   }, [loadInitial]);
+
+  useEffect(() => {
+    saveModelProfiles(modelProfiles);
+  }, [modelProfiles]);
+
+  const saveModelProfile = useCallback(
+    async (profile: ModelProviderProfile) => {
+      setModelProfiles((current) => upsertProfile(current, profile));
+      try {
+        const response = await applyGlobalModelConfig(profile);
+        setConfig(response.config || {});
+        await refreshDoctor();
+        setNotice({ tone: "info", text: `已保存并应用为全局模型：${profile.name}` });
+      } catch (error) {
+        setNotice({
+          tone: "error",
+          text: `已保存到历史，但应用全局失败：${error instanceof Error ? error.message : String(error)}`,
+        });
+        throw error;
+      }
+    },
+    [refreshDoctor],
+  );
+
+  const deleteModelProfile = useCallback(
+    (profileId: string) => {
+      const profile = modelProfiles.find((item) => item.id === profileId);
+      setModelProfiles((current) => current.filter((item) => item.id !== profileId));
+      if (runProfileId === profileId) setRunProfileId("manual");
+      if (recommendProfileId === profileId) setRecommendProfileId("manual");
+      setNotice({ tone: "info", text: `已删除模型供应商：${profile?.name || profileId}` });
+    },
+    [modelProfiles, recommendProfileId, runProfileId],
+  );
+
+  const recordLlmProfileUsage = useCallback((form: HTMLFormElement) => {
+    const data = new FormData(form);
+    const mode = String(data.get("llm_mode") || "");
+    if (mode !== "api") return;
+
+    const profileId = String(data.get("llm_profile_id") || "");
+    const selectedModel = String(data.get("llm_model") || "").trim();
+    const now = new Date().toISOString();
+    if (profileId && profileId !== "manual") {
+      setModelProfiles((current) =>
+        sortProfiles(
+          current.map((profile) =>
+            profile.id === profileId
+              ? {
+                  ...profile,
+                  selected_model: selectedModel || profile.selected_model,
+                  models: normalizeModels([...(profile.models || []), selectedModel]),
+                  last_used_at: now,
+                  updated_at: now,
+                }
+              : profile,
+          ),
+        ),
+      );
+      return;
+    }
+
+    const next = profileFromForm(data);
+    if (next) {
+      setModelProfiles((current) => upsertProfile(current, next));
+    }
+  }, []);
 
   const pollJob = useCallback(async (jobId: string) => {
     try {
@@ -297,13 +571,15 @@ function App() {
       setNotice({ tone: "error", text: "请填写标的代码。" });
       return;
     }
+    const llm = collectLlmSettings(form);
+    recordLlmProfileUsage(form);
     const payload = {
       ticker,
       analysis_date: String(data.get("analysis_date") || today()),
       analysts,
       research_depth: Number(data.get("research_depth") || 3),
       output_language: String(data.get("output_language") || "Chinese"),
-      llm: collectLlmSettings(form),
+      llm,
     };
     setView("logs");
     setNotice(null);
@@ -323,6 +599,8 @@ function App() {
     event.preventDefault();
     const form = event.currentTarget;
     const data = new FormData(form);
+    const llm = collectLlmSettings(form);
+    recordLlmProfileUsage(form);
     const payload = {
       market: String(data.get("market") || "us"),
       horizon: String(data.get("horizon") || "swing"),
@@ -332,7 +610,7 @@ function App() {
       research_depth: Number(data.get("research_depth") || 5),
       trade_date: String(data.get("trade_date") || today()),
       universe: String(data.get("universe") || "").trim(),
-      llm: collectLlmSettings(form),
+      llm,
     };
     setView("logs");
     setNotice(null);
@@ -417,6 +695,9 @@ function App() {
             config={config}
             llmMode={runLlmMode}
             setLlmMode={setRunLlmMode}
+            modelProfiles={modelProfiles}
+            modelProfileId={runProfileId}
+            setModelProfileId={setRunProfileId}
             onSubmit={handleRun}
             isRunning={isRunning}
             job={job}
@@ -428,9 +709,20 @@ function App() {
             config={config}
             llmMode={recommendLlmMode}
             setLlmMode={setRecommendLlmMode}
+            modelProfiles={modelProfiles}
+            modelProfileId={recommendProfileId}
+            setModelProfileId={setRecommendProfileId}
             onSubmit={handleRecommend}
             isRunning={isRunning}
             doctor={doctor}
+          />
+        ) : null}
+        {activeView === "models" ? (
+          <ModelsPage
+            config={config}
+            profiles={modelProfiles}
+            onSave={saveModelProfile}
+            onDelete={deleteModelProfile}
           />
         ) : null}
         {activeView === "reports" ? (
@@ -554,6 +846,9 @@ function RunPage({
   config,
   llmMode,
   setLlmMode,
+  modelProfiles,
+  modelProfileId,
+  setModelProfileId,
   onSubmit,
   isRunning,
   job,
@@ -562,6 +857,9 @@ function RunPage({
   config: EnvConfig;
   llmMode: LlmMode;
   setLlmMode: (mode: LlmMode) => void;
+  modelProfiles: ModelProviderProfile[];
+  modelProfileId: string;
+  setModelProfileId: (profileId: string) => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
   isRunning: boolean;
   job: JobSnapshot | null;
@@ -616,6 +914,9 @@ function RunPage({
             config={config}
             mode={llmMode}
             setMode={setLlmMode}
+            profiles={modelProfiles}
+            profileId={modelProfileId}
+            setProfileId={setModelProfileId}
             apiKeyPlaceholder="仅用于本次分析，不写入 .env"
           />
           <div className="form-actions span-2">
@@ -650,6 +951,9 @@ function RecommendPage({
   config,
   llmMode,
   setLlmMode,
+  modelProfiles,
+  modelProfileId,
+  setModelProfileId,
   onSubmit,
   isRunning,
   doctor,
@@ -657,6 +961,9 @@ function RecommendPage({
   config: EnvConfig;
   llmMode: LlmMode;
   setLlmMode: (mode: LlmMode) => void;
+  modelProfiles: ModelProviderProfile[];
+  modelProfileId: string;
+  setModelProfileId: (profileId: string) => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
   isRunning: boolean;
   doctor: DoctorPayload | null;
@@ -722,6 +1029,9 @@ function RecommendPage({
               config={config}
               mode={llmMode}
               setMode={setLlmMode}
+              profiles={modelProfiles}
+              profileId={modelProfileId}
+              setProfileId={setModelProfileId}
               apiKeyPlaceholder="仅用于本次荐股，不写入 .env"
             />
             <div className="form-actions span-2">
@@ -779,13 +1089,28 @@ function LlmFields({
   config,
   mode,
   setMode,
+  profiles,
+  profileId,
+  setProfileId,
   apiKeyPlaceholder,
 }: {
   config: EnvConfig;
   mode: LlmMode;
   setMode: (mode: LlmMode) => void;
+  profiles: ModelProviderProfile[];
+  profileId: string;
+  setProfileId: (profileId: string) => void;
   apiKeyPlaceholder: string;
 }) {
+  const selectedProfile = profiles.find((profile) => profile.id === profileId) || null;
+  const [profileModelById, setProfileModelById] = useState<Record<string, string>>({});
+  const selectedProfileModel = selectedProfile
+    ? profileModelById[selectedProfile.id] ||
+      selectedProfile.selected_model ||
+      selectedProfile.models[0] ||
+      ""
+    : "";
+
   return (
     <fieldset className="llm-panel span-2">
       <legend>模型来源</legend>
@@ -802,10 +1127,68 @@ function LlmFields({
           </Select>
         </Field>
         {mode === "api" ? (
-          <Field label="供应商">
+          <Field label="历史配置" hint="可在“模型配置”里新增或编辑供应商。">
+            <Select
+              name="llm_profile_id"
+              value={selectedProfile ? selectedProfile.id : "manual"}
+              onChange={(event) => setProfileId(event.target.value)}
+            >
+              <option value="manual">新建 / 临时 API Key</option>
+              {profiles.map((profile) => (
+                <option key={profile.id} value={profile.id}>
+                  {profile.name} · {providerLabel(profile.provider)}
+                </option>
+              ))}
+            </Select>
+          </Field>
+        ) : null}
+        {mode === "api" && selectedProfile ? (
+          <>
+            <Field label="模型">
+              <Select
+                name="llm_model"
+                value={selectedProfileModel}
+                onChange={(event) =>
+                  setProfileModelById((current) => ({
+                    ...current,
+                    [selectedProfile.id]: event.target.value,
+                  }))
+                }
+              >
+                {selectedProfile.models.map((model) => (
+                  <option key={model} value={model}>
+                    {model}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            <div className="saved-profile-summary span-2">
+              <div>
+                <KeyRound />
+                <span>{maskApiKey(selectedProfile.api_key)}</span>
+              </div>
+              <div>
+                <Settings2 />
+                <span>{providerLabel(selectedProfile.provider)}</span>
+              </div>
+              <div>
+                <Database />
+                <span>{selectedProfile.base_url || "供应商默认地址"}</span>
+              </div>
+            </div>
+            <input type="hidden" name="llm_provider" value={selectedProfile.provider} />
+            <input type="hidden" name="llm_base_url" value={selectedProfile.base_url || ""} />
+            <input type="hidden" name="llm_api_key" value={selectedProfile.api_key} />
+          </>
+        ) : null}
+        {mode === "api" && !selectedProfile ? (
+          <Field label="API 格式">
             <Select name="llm_provider" defaultValue="openai-compatible">
               <option value="openai-compatible">OpenAI 兼容 / 中转站</option>
               <option value="openai">OpenAI</option>
+              <option value="anthropic">Anthropic Messages</option>
+              <option value="google">Google Gemini</option>
+              <option value="azure">Azure OpenAI</option>
               <option value="deepseek">DeepSeek</option>
               <option value="openrouter">OpenRouter</option>
               <option value="xai">xAI</option>
@@ -820,26 +1203,41 @@ function LlmFields({
         ) : null}
         {mode !== "env" ? (
           <>
-            <Field label="模型名">
-              <Input
-                name="llm_model"
-                defaultValue={mode === "ollama" ? "qwen3:latest" : config.quick_model || ""}
-                placeholder="gpt-5.4-mini"
-              />
-            </Field>
-            <Field label="接口地址">
-              <Input
-                name="llm_base_url"
-                defaultValue={mode === "ollama" ? "http://localhost:11434/v1" : config.endpoint || ""}
-                placeholder="https://ai.yxkl.cloud/v1"
-              />
-            </Field>
+            {mode !== "api" || !selectedProfile ? (
+              <>
+                <Field label="模型名">
+                  <Input
+                    name="llm_model"
+                    defaultValue={mode === "ollama" ? "qwen3:latest" : config.quick_model || ""}
+                    placeholder="gpt-5.4-mini"
+                  />
+                </Field>
+                <Field label="接口地址">
+                  <Input
+                    name="llm_base_url"
+                    defaultValue={mode === "ollama" ? "http://localhost:11434/v1" : config.endpoint || ""}
+                    placeholder="https://ai.yxkl.cloud/v1"
+                  />
+                </Field>
+              </>
+            ) : null}
           </>
         ) : null}
-        {mode === "api" ? (
+        {mode === "api" && !selectedProfile ? (
           <Field label="API Key">
             <Input name="llm_api_key" type="password" autoComplete="off" placeholder={apiKeyPlaceholder} />
           </Field>
+        ) : null}
+        {mode === "api" && !selectedProfile ? (
+          <>
+            <Field label="历史名称">
+              <Input name="llm_profile_name" placeholder="例如 BigModel / gpt-5.4-mini" />
+            </Field>
+            <label className="inline-check">
+              <input type="checkbox" name="llm_save_history" />
+              <span>保存这次 API Key 到历史配置</span>
+            </label>
+          </>
         ) : null}
       </div>
       {mode === "env" ? (
@@ -848,6 +1246,287 @@ function LlmFields({
         </p>
       ) : null}
     </fieldset>
+  );
+}
+
+type ModelProfileDraft = {
+  id?: string;
+  name: string;
+  provider: string;
+  base_url: string;
+  api_key: string;
+  models: string[];
+  selected_model: string;
+};
+
+function ModelsPage({
+  config,
+  profiles,
+  onSave,
+  onDelete,
+}: {
+  config: EnvConfig;
+  profiles: ModelProviderProfile[];
+  onSave: (profile: ModelProviderProfile) => Promise<void>;
+  onDelete: (profileId: string) => void;
+}) {
+  const makeDraft = useCallback(
+    (profile?: ModelProviderProfile): ModelProfileDraft => {
+      if (profile) {
+        const selectedModel = profile.selected_model || profile.models[0] || "";
+        return {
+          id: profile.id,
+          name: profile.name,
+          provider: profile.provider,
+          base_url: profile.base_url || "",
+          api_key: profile.api_key,
+          models: profile.models.length ? profile.models : [selectedModel],
+          selected_model: selectedModel,
+        };
+      }
+      const provider = "openai-compatible";
+      const model = config.quick_model || defaultModelsForProvider(provider)[0];
+      return {
+        name: "",
+        provider,
+        base_url: config.endpoint || defaultBaseUrlForProvider(provider),
+        api_key: "",
+        models: [model],
+        selected_model: model,
+      };
+    },
+    [config.endpoint, config.quick_model],
+  );
+  const [draft, setDraft] = useState<ModelProfileDraft>(() => makeDraft());
+  const [message, setMessage] = useState("");
+  const sortedProfiles = useMemo(() => sortProfiles(profiles), [profiles]);
+
+  const resetDraft = () => {
+    setDraft(makeDraft());
+    setMessage("");
+  };
+
+  const updateDraft = (patch: Partial<ModelProfileDraft>) => {
+    setDraft((current) => ({ ...current, ...patch }));
+  };
+
+  const updateModel = (index: number, value: string) => {
+    setDraft((current) => {
+      const models = [...current.models];
+      models[index] = value;
+      return {
+        ...current,
+        models,
+        selected_model: current.selected_model || value,
+      };
+    });
+  };
+
+  const addModel = () => {
+    setDraft((current) => ({ ...current, models: [...current.models, ""] }));
+  };
+
+  const removeModel = (index: number) => {
+    setDraft((current) => {
+      const models = current.models.filter((_, itemIndex) => itemIndex !== index);
+      const nextModels = models.length ? models : [""];
+      return {
+        ...current,
+        models: nextModels,
+        selected_model: nextModels.includes(current.selected_model) ? current.selected_model : nextModels[0],
+      };
+    });
+  };
+
+  const changeProvider = (provider: string) => {
+    const defaults = defaultModelsForProvider(provider);
+    const baseUrl = defaultBaseUrlForProvider(provider);
+    setDraft((current) => ({
+      ...current,
+      provider,
+      base_url: current.id ? current.base_url : baseUrl,
+      models: current.id ? current.models : defaults,
+      selected_model: current.id ? current.selected_model : defaults[0],
+    }));
+  };
+
+  const submitProfile = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const models = normalizeModels(draft.models);
+    const selectedModel = draft.selected_model && models.includes(draft.selected_model) ? draft.selected_model : models[0];
+    if (!draft.name.trim()) {
+      setMessage("请填写供应商名称。");
+      return;
+    }
+    if (!draft.api_key.trim()) {
+      setMessage("请填写 API Key。");
+      return;
+    }
+    if (!models.length || !selectedModel) {
+      setMessage("至少添加一个模型名。");
+      return;
+    }
+    if (draft.provider === "openai-compatible" && !draft.base_url.trim()) {
+      setMessage("OpenAI 兼容接口需要填写 Base URL。");
+      return;
+    }
+    const now = new Date().toISOString();
+    const profile = {
+      id: draft.id || createProfileId(),
+      name: draft.name.trim(),
+      provider: draft.provider,
+      base_url: draft.base_url.trim(),
+      api_key: draft.api_key.trim(),
+      models,
+      selected_model: selectedModel,
+      created_at: profiles.find((profile) => profile.id === draft.id)?.created_at || now,
+      updated_at: now,
+    };
+    setMessage("正在保存并应用到全局配置...");
+    try {
+      await onSave(profile);
+      setMessage("已保存并应用为全局默认模型。");
+    } catch (error) {
+      setMessage(`已保存到历史，但应用全局失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+
+  return (
+    <section className="models-layout">
+      <Card className="model-list-panel">
+        <CardHeader
+          title="模型供应商"
+          eyebrow="API key history"
+          action={
+            <Button type="button" variant="secondary" onClick={resetDraft}>
+              <Plus data-icon="inline-start" />
+              新建
+            </Button>
+          }
+        />
+        {sortedProfiles.length ? (
+          <div className="profile-list">
+            {sortedProfiles.map((profile) => (
+              <button
+                key={profile.id}
+                className={draft.id === profile.id ? "profile-item active" : "profile-item"}
+                type="button"
+                onClick={() => {
+                  setDraft(makeDraft(profile));
+                  setMessage("");
+                }}
+              >
+                <span className="provider-dot" aria-hidden="true" />
+                <span>
+                  <strong>{profile.name}</strong>
+                  <small>{profile.models.length} 个模型 · {maskApiKey(profile.api_key)}</small>
+                </span>
+              </button>
+            ))}
+          </div>
+        ) : (
+          <EmptyState title="还没有保存的供应商" detail="在右侧添加一个 API 供应商后，就能在分析表单里直接选择它。" />
+        )}
+      </Card>
+
+      <Card>
+        <CardHeader
+          title={draft.id ? "编辑模型供应商" : "添加模型供应商"}
+          eyebrow="custom provider"
+          action={
+            draft.id ? (
+              <Button
+                type="button"
+                variant="danger"
+                onClick={() => {
+                  if (draft.id) onDelete(draft.id);
+                  resetDraft();
+                }}
+              >
+                <Trash2 data-icon="inline-start" />
+                删除
+              </Button>
+            ) : null
+          }
+        />
+        <form className="form-grid model-form" onSubmit={submitProfile}>
+          <Field label="名称">
+            <Input
+              value={draft.name}
+              onChange={(event) => updateDraft({ name: event.target.value })}
+              placeholder="如：智谱 GLM"
+              autoComplete="off"
+            />
+          </Field>
+          <Field label="API 格式">
+            <Select value={draft.provider} onChange={(event) => changeProvider(event.target.value)}>
+              {API_PROVIDER_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Field label="Base URL" hint="官方默认接口可以留空；中转站通常填写 https://.../v1">
+            <Input
+              value={draft.base_url}
+              onChange={(event) => updateDraft({ base_url: event.target.value })}
+              placeholder="https://api.example.com/v1"
+              autoComplete="off"
+            />
+          </Field>
+          <Field label="API Key" hint="保存在当前浏览器本地，不写入 .env。">
+            <Input
+              value={draft.api_key}
+              onChange={(event) => updateDraft({ api_key: event.target.value })}
+              type="password"
+              placeholder="输入 API Key"
+              autoComplete="off"
+            />
+          </Field>
+          <div className="field span-2">
+            <span>模型列表</span>
+            <div className="model-list-editor">
+              {draft.models.map((model, index) => (
+                <div className="model-row" key={`model-${index}`}>
+                  <Input
+                    value={model}
+                    onChange={(event) => updateModel(index, event.target.value)}
+                    placeholder="gpt-5.4-mini"
+                    autoComplete="off"
+                    aria-label={`模型 ${index + 1}`}
+                  />
+                  <label className="model-default">
+                    <input
+                      type="radio"
+                      name="default_model"
+                      checked={draft.selected_model === model && Boolean(model.trim())}
+                      onChange={() => updateDraft({ selected_model: model })}
+                      disabled={!model.trim()}
+                    />
+                    默认
+                  </label>
+                  <IconButton label="删除模型" type="button" onClick={() => removeModel(index)}>
+                    <Trash2 />
+                  </IconButton>
+                </div>
+              ))}
+            </div>
+            <Button type="button" variant="secondary" onClick={addModel}>
+              <Plus data-icon="inline-start" />
+              添加模型
+            </Button>
+          </div>
+          {message ? <p className="model-message span-2">{message}</p> : null}
+          <div className="form-actions span-2">
+            <Button type="submit">
+              <CheckCircle2 data-icon="inline-start" />
+              保存供应商
+            </Button>
+          </div>
+        </form>
+      </Card>
+    </section>
   );
 }
 

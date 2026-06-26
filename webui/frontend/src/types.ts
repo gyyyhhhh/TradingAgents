@@ -1,6 +1,19 @@
-export type ViewId = "run" | "recommend" | "reports" | "diagnostics" | "logs";
+export type ViewId = "run" | "recommend" | "models" | "reports" | "diagnostics" | "logs";
 
 export type LlmMode = "env" | "ollama" | "api";
+
+export interface ModelProviderProfile {
+  id: string;
+  name: string;
+  provider: string;
+  base_url?: string;
+  api_key: string;
+  models: string[];
+  selected_model?: string;
+  created_at: string;
+  updated_at: string;
+  last_used_at?: string;
+}
 
 export interface EnvConfig {
   provider?: string;
@@ -8,6 +21,8 @@ export interface EnvConfig {
   deep_model?: string;
   endpoint?: string;
   key_suffix?: string;
+  key_env?: string;
+  fred_key_suffix?: string;
   rsshub_base_url?: string;
 }
 

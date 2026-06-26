@@ -5,7 +5,7 @@ import path from "node:path";
 const root = process.cwd();
 const outDir = path.join(root, "test-artifacts");
 const baseUrl = process.env.TRADINGAGENTS_WEB_URL || "http://127.0.0.1:8799";
-const pages = ["run", "recommend", "reports", "diagnostics", "logs"];
+const pages = ["run", "recommend", "models", "reports", "diagnostics", "logs"];
 const viewports = [
   { name: "desktop", width: 1440, height: 950 },
   { name: "mobile", width: 390, height: 844 },
@@ -75,7 +75,7 @@ for (const viewport of viewports) {
 
   for (const id of pages) {
     const label = `${viewport.name}-${id}`;
-    await page.goto(`${baseUrl}/#${id}`, { waitUntil: "networkidle" });
+    await page.goto(`${baseUrl}/#${id}`, { waitUntil: "domcontentloaded" });
     await page.waitForSelector(".app-shell", { timeout: 10000 });
     failures.push(...(await inspectPage(page, label)));
     await page.screenshot({
@@ -84,13 +84,13 @@ for (const viewport of viewports) {
     });
   }
 
-  await page.goto(`${baseUrl}/#recommend`, { waitUntil: "networkidle" });
+  await page.goto(`${baseUrl}/#recommend`, { waitUntil: "domcontentloaded" });
   await page.selectOption("select[name='llm_mode']", "api");
   await page.waitForSelector("input[name='llm_api_key']", { timeout: 5000 });
   await page.selectOption("select[name='llm_mode']", "ollama");
   await page.waitForSelector("input[name='llm_base_url']", { timeout: 5000 });
 
-  await page.goto(`${baseUrl}/#reports`, { waitUntil: "networkidle" });
+  await page.goto(`${baseUrl}/#reports`, { waitUntil: "domcontentloaded" });
   const reportCount = await page.locator(".report-item").count();
   if (reportCount > 0) {
     await page.locator(".report-item .danger-link").first().click();
