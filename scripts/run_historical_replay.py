@@ -16,7 +16,12 @@ from tradingagents.recommender.performance_tracker.tracker_pipeline import Perfo
 from tradingagents.recommender.recommendation_pipeline import RecommendationPipeline, save_recommendation_artifacts
 
 
-def parse_dates(value: str) -> list[str]:
+def parse_dates(value: str | list[str]) -> list[str]:
+    if isinstance(value, list):
+        dates: list[str] = []
+        for item in value:
+            dates.extend(parse_dates(item))
+        return dates
     path = Path(value)
     if path.exists():
         return [line.strip() for line in path.read_text(encoding="utf-8-sig").splitlines() if line.strip() and not line.strip().startswith("#")]
@@ -145,10 +150,10 @@ def run_historical_replay(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="在多个历史交易日期上运行推荐回放。")
-    parser.add_argument("--dates", required=True, help="逗号分隔的日期，或每行一个日期的文本文件。")
+    parser.add_argument("--dates", nargs="+", required=True, help="逗号分隔日期、多个日期参数，或每行一个日期的文本文件。")
     parser.add_argument("--market", required=True)
     parser.add_argument("--universe", required=True)
-    parser.add_argument("--price-csv", required=True)
+    parser.add_argument("--price-csv", required=True, help="用于评估后续收益的本地价格 CSV 或价格目录。")
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--tracking-dir", default=None)
     parser.add_argument("--horizon", default="swing")

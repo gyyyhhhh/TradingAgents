@@ -100,6 +100,11 @@ def _fake_save_recommendation_artifacts(result: dict, save_dir: Path):
 
 def test_parse_dates_from_csv_and_file(tmp_path):
     assert parse_dates("2026-06-01, 2026-06-02") == ["2026-06-01", "2026-06-02"]
+    assert parse_dates(["2026-06-01", "2026-06-02,2026-06-03"]) == [
+        "2026-06-01",
+        "2026-06-02",
+        "2026-06-03",
+    ]
 
     dates_file = tmp_path / "dates.txt"
     dates_file.write_text("# comment\n2026-06-03\n\n2026-06-04\n", encoding="utf-8")

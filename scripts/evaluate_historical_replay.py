@@ -290,12 +290,17 @@ def write_historical_outputs(summary: dict[str, Any], output_dir: Path) -> tuple
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="聚合历史推荐回放的绩效摘要。")
-    parser.add_argument("--input", nargs="+", required=True, help="performance_summary.json 文件，或包含这些文件的目录。")
+    parser.add_argument("--input", nargs="+", default=[], help="performance_summary.json 文件，或包含这些文件的目录。")
+    parser.add_argument("--input-dir", action="append", default=[], help="包含 performance_summary.json 的历史回放目录。")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--replay-id", default="historical_replay")
     args = parser.parse_args()
 
-    paths = _summary_paths(args.input)
+    input_paths = [*args.input, *args.input_dir]
+    if not input_paths:
+        parser.error("--input 或 --input-dir 至少需要提供一个")
+
+    paths = _summary_paths(input_paths)
     summaries = _load_summaries(paths)
     summary = build_historical_summary(
         summaries,
