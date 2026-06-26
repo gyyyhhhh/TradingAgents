@@ -2,7 +2,25 @@
 
 ## 2026-06-26 - Portfolio Risk 稳定基线验收完成
 
-Stable baseline: `recommender-afml-schema-v1`
+Stable baseline: `stable-20260626-portfolio-risk-v1`
+
+Commit:
+`e1e76a6 feat: add portfolio risk v1 with APM HRP Black-Litterman controls`
+
+Scope:
+- AFML decision gates
+- APM active risk budget
+- HRP proxy
+- Black-Litterman lite
+- Systematic Trading risk controls
+- Portfolio risk contribution
+- Validation/audit scripts
+
+Excluded:
+- webui working tree changes
+- local reports
+- cache/local_state
+- secrets and `.env` files
 
 本轮目标：
 - 将 Active Portfolio Management、Hierarchical Risk Parity、Black-Litterman、Systematic Trading 的组合风控思想落到 Portfolio Risk 层。
