@@ -170,6 +170,50 @@ def test_build_historical_summary_calibrates_scores():
     assert summary["score_calibration"]["higher_score_better"] is True
 
 
+def test_score_calibration_recommends_thresholds_with_sample_warning():
+    outcomes = []
+    for symbol, score, excess, ret, mae, beat in [
+        ("A95", 95, 0.11, 0.14, -0.02, True),
+        ("A88", 88, 0.07, 0.10, -0.03, True),
+        ("A76", 76, 0.04, 0.07, -0.03, True),
+        ("A64", 64, -0.02, 0.00, -0.06, False),
+        ("A54", 54, -0.06, -0.04, -0.09, False),
+        ("A42", 42, -0.08, -0.06, -0.12, False),
+    ]:
+        outcomes.append(
+            {
+                "symbol": symbol,
+                "action": "BUY" if score >= 70 else "WATCH" if score >= 55 else "AVOID",
+                "final_score": score,
+                "confidence": score / 100,
+                "recommended_position": 0.05,
+                "sector": "mock",
+                "return_5d": ret / 2,
+                "return_20d": ret,
+                "excess_return_5d": excess / 2,
+                "excess_return_20d": excess,
+                "max_adverse_excursion": mae,
+                "outperformed_benchmark": beat,
+                "missing_price_data": False,
+            }
+        )
+
+    summary = build_historical_summary(
+        [{"run_id": "calibration", "market": "us_equity", "_source_summary": "calibration.json", "outcomes": outcomes}],
+        replay_id="calibration",
+    )
+
+    assert summary["score_buckets"]["90-100"]["count"] == 1
+    assert summary["score_buckets"]["80-89"]["count"] == 1
+    assert summary["score_buckets"]["70-79"]["avg_excess_return_20d"] == 0.04
+    assert summary["recommended_thresholds"]["buy_threshold"] == 75
+    assert summary["recommended_thresholds"]["avoid_below"] == 70
+    assert summary["recommended_thresholds"]["auto_apply"] is False
+    assert summary["recommended_thresholds"]["status"] == "exploratory"
+    assert summary["sample_diagnostics"]["sample_quality"] == "very_thin"
+    assert any(item["threshold"] == 75 and item["sample_ok"] for item in summary["threshold_candidates"])
+
+
 def test_run_historical_replay_generates_batch_outputs(tmp_path, monkeypatch):
     monkeypatch.setattr("scripts.run_historical_replay.save_recommendation_artifacts", _fake_save_recommendation_artifacts)
     price_csv = tmp_path / "prices.csv"
@@ -206,4 +250,7 @@ def test_write_historical_outputs(tmp_path):
     summary_path, report_path = write_historical_outputs(summary, tmp_path)
 
     assert json.loads(summary_path.read_text(encoding="utf-8"))["replay_id"] == "empty"
-    assert "历史推荐回放评估报告" in report_path.read_text(encoding="utf-8")
+    report_text = report_path.read_text(encoding="utf-8")
+    assert "历史推荐回放评估报告" in report_text
+    assert "阈值建议" in report_text
+    assert "阈值候选" in report_text

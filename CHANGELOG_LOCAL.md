@@ -1,5 +1,40 @@
 # CHANGELOG_LOCAL
 
+## 2026-06-27 - Score Calibration v1 from book learning
+
+Branch: `historical-replay-v1`
+
+Goal:
+- 继续把已发书籍里的方法落到系统中，本轮不新增分析员，聚焦历史回放后的分数校准。
+- 让 Historical Replay 不只回答“过去表现如何”，还回答“当前 final_score / BUY 阈值是否值得信任”。
+
+Applied book principles:
+- `Machine Learning for Asset Managers`: 用历史样本回放做分数分层、阈值候选和样本质量诊断，避免只看单次推荐。
+- `Advances in Financial Machine Learning`: 阈值建议默认不自动应用，并明确样本偏薄/测试集过拟合风险。
+- `Designing Data-Intensive Applications`: 校准结果是由 performance summary 派生的可再生成数据，不改变原始推荐 snapshot。
+- `AI Engineering`: 输出机器可读 JSON 和人可读 Markdown，同时保留测试覆盖。
+
+Implemented:
+- `scripts/evaluate_historical_replay.py`
+  - 新增 `score_buckets` / `by_score_bucket_10pt`，按 10 分桶统计后续表现。
+  - 新增 `threshold_candidates`，扫描候选买入阈值并输出样本量、胜率、20日超额收益、最大不利波动和效用。
+  - 新增 `recommended_thresholds`，给出买入、观察、回避阈值建议；默认 `auto_apply=false`。
+  - 新增 `sample_diagnostics`，标注 `very_thin` / `thin` / `usable` / `strong`。
+  - Markdown 报告新增“阈值建议”和“阈值候选”表格。
+- `docs/book_learning_application_map.md`
+  - 记录 AFML、Machine Learning for Asset Managers、Active Portfolio Management、AI Engineering、DDIA 分别落到哪些模块。
+- `tests/test_historical_replay.py`
+  - 覆盖 10 分桶、阈值建议、样本质量警告、阈值候选输出。
+
+Validation:
+- Historical replay targeted tests: `5 passed`
+- Historical replay + performance tracker tests: `6 passed`
+- Full pytest: `467 passed, 1 skipped, 84 subtests passed`
+
+Notes:
+- 本轮不会自动修改荐股默认阈值；阈值校准先作为研究证据输出。
+- 稳定 tag `stable-20260626-historical-replay-v1` 未移动。
+
 ## 2026-06-26 - Historical Replay & Score Calibration v1
 
 Branch: `historical-replay-v1`
